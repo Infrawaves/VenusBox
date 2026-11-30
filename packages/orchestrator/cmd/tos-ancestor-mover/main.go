@@ -34,6 +34,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -62,7 +63,12 @@ func main() {
 	destBucket := flag.String("dest-bucket", "", "destination bucket to move ref_count=0 build objects into")
 	dryRun := flag.Bool("dry-run", false, "list what would be moved without copying or deleting anything")
 	onlyAncestorID := flag.String("ancestor-id", "", "if set, move only this one ancestor_id instead of every ref_count=0 row (for a trial run before moving everything)")
+	workers := flag.Int("workers", 8, "number of ancestors to move concurrently")
 	flag.Parse()
+
+	if *workers < 1 {
+		log.Fatalf("-workers must be at least 1, got %d", *workers)
+	}
 
 	if *destBucket == "" {
 		fmt.Fprintln(os.Stderr, "usage: tos-ancestor-mover -dest-bucket <bucket> [-dry-run] [-ancestor-id <uuid>]")
@@ -119,25 +125,45 @@ func main() {
 			log.Fatalf("query ref_count=0 ancestors: %s", err)
 		}
 	}
-	log.Printf("tos-ancestor-mover: %d ancestor(s) to process, source=%s dest=%s dry_run=%v", len(ancestorIDs), sourceBucket, *destBucket, *dryRun)
+	log.Printf("tos-ancestor-mover: %d ancestor(s) to process, source=%s dest=%s dry_run=%v workers=%d", len(ancestorIDs), sourceBucket, *destBucket, *dryRun, *workers)
 
-	enc := json.NewEncoder(os.Stdout)
-	var moved, skipped, failed int
+	var (
+		outputMu sync.Mutex // guards enc (json.Encoder isn't safe for concurrent Encode calls) and the counters below it
+		enc      = json.NewEncoder(os.Stdout)
+		moved    int
+		skipped  int
+		failed   int
+		sem      = make(chan struct{}, *workers)
+		wg       sync.WaitGroup
+	)
 	for _, ancestorID := range ancestorIDs {
-		result := moveBuild(ctx, pool, client, sourceBucket, *destBucket, ancestorID, *dryRun)
-		if err := enc.Encode(result); err != nil {
-			log.Printf("failed to encode result for %s: %s", ancestorID, err)
-		}
+		sem <- struct{}{}
+		wg.Add(1)
 
-		switch result.Status {
-		case "moved":
-			moved++
-		case "skipped_no_objects":
-			skipped++
-		case "failed":
-			failed++
-		}
+		go func(ancestorID uuid.UUID) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			result := moveBuild(ctx, pool, client, sourceBucket, *destBucket, ancestorID, *dryRun)
+
+			outputMu.Lock()
+			defer outputMu.Unlock()
+
+			if err := enc.Encode(result); err != nil {
+				log.Printf("failed to encode result for %s: %s", ancestorID, err)
+			}
+
+			switch result.Status {
+			case "moved":
+				moved++
+			case "skipped_no_objects":
+				skipped++
+			case "failed":
+				failed++
+			}
+		}(ancestorID)
 	}
+	wg.Wait()
 
 	log.Printf("tos-ancestor-mover complete: %d moved, %d skipped (no objects), %d failed", moved, skipped, failed)
 }
@@ -303,7 +329,32 @@ func listAllKeys(ctx context.Context, client *s3.Client, bucket, prefix string) 
 	return keys, nil
 }
 
+// maxSingleCopySize is S3's hard limit for a single CopyObject call (5 GiB); anything at or above it must go
+// through a multipart UploadPartCopy instead. Confirmed in production: a 5GB+ rootfs.ext4 failed CopyObject with
+// "EntityTooLarge: Your proposed upload exceeds the maximum allowed size 5GB".
+const maxSingleCopySize = 5 * 1024 * 1024 * 1024
+
+// copyPartSize is the chunk size used for multipart copies of objects at or above maxSingleCopySize. 1 GiB keeps
+// well under S3's per-part 5GiB cap while staying large enough that a multi-GB object needs only a handful of
+// UploadPartCopy calls.
+const copyPartSize = 1 * 1024 * 1024 * 1024
+
 func copyObject(ctx context.Context, client *s3.Client, sourceBucket, destBucket, key string) error {
+	headCtx, headCancel := context.WithTimeout(ctx, 1*time.Minute)
+	head, err := client.HeadObject(headCtx, &s3.HeadObjectInput{Bucket: aws.String(sourceBucket), Key: aws.String(key)})
+	headCancel()
+	if err != nil {
+		return fmt.Errorf("head object before copy: %w", err)
+	}
+
+	if head.ContentLength == nil || *head.ContentLength < maxSingleCopySize {
+		return copyObjectSingle(ctx, client, sourceBucket, destBucket, key)
+	}
+
+	return copyObjectMultipart(ctx, client, sourceBucket, destBucket, key, *head.ContentLength)
+}
+
+func copyObjectSingle(ctx context.Context, client *s3.Client, sourceBucket, destBucket, key string) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
@@ -318,6 +369,69 @@ func copyObject(ctx context.Context, client *s3.Client, sourceBucket, destBucket
 	})
 
 	return err
+}
+
+// copyObjectMultipart copies an object at or above maxSingleCopySize via CreateMultipartUpload + UploadPartCopy,
+// splitting it into copyPartSize-byte ranges. Aborts the upload on any failure so no partial/incomplete object is
+// left in destBucket — moveBuild's caller only proceeds to delete the source after every copy fully succeeds, so a
+// stray incomplete multipart upload here would otherwise just be wasted storage, not a correctness risk, but
+// aborting keeps destBucket clean on the common retry path too.
+func copyObjectMultipart(ctx context.Context, client *s3.Client, sourceBucket, destBucket, key string, size int64) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+
+	copySource := sourceBucket + "/" + key
+
+	created, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(destBucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return fmt.Errorf("create multipart upload: %w", err)
+	}
+	uploadID := created.UploadId
+
+	abort := func() {
+		_, _ = client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+			Bucket:   aws.String(destBucket),
+			Key:      aws.String(key),
+			UploadId: uploadID,
+		})
+	}
+
+	var parts []types.CompletedPart
+	for partNumber, start := int32(1), int64(0); start < size; partNumber, start = partNumber+1, start+copyPartSize {
+		end := min(start+copyPartSize, size) - 1 // UploadPartCopy's Range is an inclusive byte range
+
+		out, err := client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket:          aws.String(destBucket),
+			Key:             aws.String(key),
+			UploadId:        uploadID,
+			PartNumber:      aws.Int32(partNumber),
+			CopySource:      aws.String(copySource),
+			CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", start, end)),
+		})
+		if err != nil {
+			abort()
+
+			return fmt.Errorf("upload part copy %d (bytes %d-%d): %w", partNumber, start, end, err)
+		}
+
+		parts = append(parts, types.CompletedPart{PartNumber: aws.Int32(partNumber), ETag: out.CopyPartResult.ETag})
+	}
+
+	if _, err := client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:          aws.String(destBucket),
+		Key:             aws.String(key),
+		UploadId:        uploadID,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+	}); err != nil {
+		abort()
+
+		return fmt.Errorf("complete multipart upload: %w", err)
+	}
+
+	return nil
 }
 
 func deleteObject(ctx context.Context, client *s3.Client, bucket, key string) error {
