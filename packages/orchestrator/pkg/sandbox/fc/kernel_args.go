@@ -84,6 +84,10 @@ func ValidateCmdlineArgs(args map[string]string) error {
 		if _, reserved := reservedCmdlineParams[name]; reserved {
 			return fmt.Errorf("guest kernel cmdline parameter %q is reserved by the orchestrator", name)
 		}
+		// e2b.* carries the pmem layer layout to the guest initramfs (W0 K4).
+		if strings.HasPrefix(name, "e2b.") {
+			return fmt.Errorf("guest kernel cmdline parameter %q is reserved by the orchestrator", name)
+		}
 	}
 
 	return nil

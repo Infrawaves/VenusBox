@@ -354,6 +354,19 @@ Key mechanisms (all under `pkg/sandbox/`):
 - **Copy-on-write rootfs** (`rootfs/`, `nbd/`, `block/`): the template rootfs stays read-only;
   writes go to a per-sandbox COW cache exposed to Firecracker as an NBD block device served by
   an in-process userspace NBD server. On pause, the dirty blocks are exported as a diff.
+- **Read-only pmem layers** (`pmem.go`, `fc/pmem.go`, experimental): when `PMEM_STATIC_LAYERS_FILE`
+  is set, a template listed in that JSON file (keyed by `BaseTemplateID`, or by the template being
+  built) gets its EROFS layers as read-only virtio-pmem devices. The start script links each layer
+  file into the sandbox's mount namespace at `/fc-vm/shared-layers/<scope>/<digest>.erofs`. A cold
+  boot (template build, filesystem-only reboot) attaches the devices through the FC API; a resume
+  only creates the links, and `loadSnapshot` reopens the devices recorded in the snapshot. Each
+  layer is acquired from `pkg/layerstore` before Firecracker starts and released by the sandbox's
+  cleanup once Firecracker has exited; if Stop cannot confirm the exit, the release waits in
+  the background until the process is reaped.
+  Templates not in the file, or with no layers, boot exactly as before. For now the layer list
+  comes from that file instead of template metadata, the layer store only checks that pre-placed
+  files exist (nothing builds, downloads or verifies layers), and the list is not part of the
+  build cache key.
 - **Template cache** (`template/`): templates are fetched lazily from object storage and cached
   on local disk (and optionally on a shared NFS chunk cache, or fetched peer-to-peer from other
   nodes before upload completes). Every reader of a cached template holds a pin on it — a

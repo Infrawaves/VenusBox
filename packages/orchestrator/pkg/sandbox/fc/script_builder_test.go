@@ -108,7 +108,7 @@ func TestStartScriptBuilder_Build(t *testing.T) {
 			builder := NewStartScriptBuilder(config)
 
 			// Call Build function directly with the four parameters
-			result, err := builder.Build(tt.versions, tt.files, tt.rootfsPaths, tt.namespaceID)
+			result, err := builder.Build(tt.versions, tt.files, tt.rootfsPaths, tt.namespaceID, nil)
 			require.NoError(t, err)
 			require.NotNil(t, result)
 

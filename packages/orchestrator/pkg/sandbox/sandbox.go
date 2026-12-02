@@ -929,6 +929,9 @@ type Factory struct {
 	// for the same reason: every one of those outcomes returns the same nil to the
 	// resume, so nothing else can tell them apart.
 	swapEnvdBinary func(ctx context.Context, rootfsPath, srcPath string) (rootfs.SwapResult, error)
+
+	// pmem is the source of pmem layer lists; nil turns pmem off.
+	pmem *pmemSource
 }
 
 // offlineSwap is the offline swap implementation this Factory should use.
@@ -983,6 +986,7 @@ func NewFactory(
 		// warm counter exists to make distinguishable from a working node.
 		envdBinCache: newEnvdBinCache(config.OrchestratorBaseDir),
 		envdTargets:  &envdTargetVersions{},
+		pmem:         newPmemSource(config),
 	}
 
 	// Warm the promoted binary now rather than leaving it to the first resume that
@@ -1186,6 +1190,8 @@ type createOptions struct {
 	// endAt, when set, is the sandbox's end time instead of the timeout
 	// counted from the create.
 	endAt time.Time
+	// pmem attaches the template's pmem layers (WithPmemLayers).
+	pmem bool
 }
 
 type CreateOption func(*createOptions)
@@ -1347,7 +1353,15 @@ func (f *Factory) CreateSandbox(
 	cleanup.Add(ctx, cgroupHandle.Remove)
 	cgroupRemovalRegistered = true
 
-	fcHandle, err := fc.NewProcess(
+	var pmem *fc.PmemConfig
+	var fcHandle *fc.Process
+	if createOpts.pmem {
+		if pmem, err = f.acquirePmem(ctx, cleanup, config, runtime, func() <-chan struct{} { return fcExitWait(fcHandle) }); err != nil {
+			return nil, err
+		}
+	}
+
+	fcHandle, err = fc.NewProcess(
 		ctx,
 		execCtx,
 		f.config,
@@ -1357,6 +1371,7 @@ func (f *Factory) CreateSandbox(
 		config.FirecrackerConfig,
 		rootfsProvider,
 		fc.ConstantRootfsPaths,
+		pmem,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init FC: %w", err)
@@ -1970,6 +1985,12 @@ func (f *Factory) ResumeSandbox(
 	cleanup.Add(ctx, cgroupHandle.Remove)
 	cgroupRemovalRegistered = true
 
+	var fcHandle *fc.Process
+	pmem, err := f.acquirePmem(ctx, cleanup, config, runtime, func() <-chan struct{} { return fcExitWait(fcHandle) })
+	if err != nil {
+		return nil, err
+	}
+
 	fcHandle, fcErr := fc.NewProcess(
 		ctx,
 		execCtx,
@@ -1985,6 +2006,7 @@ func (f *Factory) ResumeSandbox(
 			TemplateID:      config.BaseTemplateID,
 			BuildID:         rootfs.Header().Metadata.BaseBuildId.String(),
 		},
+		pmem,
 	)
 	if fcErr != nil {
 		return nil, fmt.Errorf("failed to create FC: %w", fcErr)

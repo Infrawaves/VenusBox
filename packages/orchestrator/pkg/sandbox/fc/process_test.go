@@ -165,3 +165,34 @@ func startSetsidCommand(t *testing.T, ctx context.Context, name string, args ...
 
 	return cmd
 }
+
+// A Stop that times out after SIGKILL returns with the process still unreaped: Started stays
+// true and Exited false, which is what keeps its pmem layers held.
+func TestProcessStartedAndExitedAfterStopTimeout(t *testing.T) {
+	t.Parallel()
+
+	notStarted := &Process{cmd: exec.CommandContext(t.Context(), "true"), Exit: utils.NewErrorOnce()}
+	require.False(t, notStarted.Started())
+	require.False(t, notStarted.Exited(), "Exit never resolves for a process that was not started")
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	cmd := startSetsidCommand(t, ctx, "sleep", "60")
+	// Nothing reaps the process, so Exit stays unresolved and Stop runs out its deadlines.
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	})
+
+	p := &Process{
+		cmd:         cmd,
+		Exit:        utils.NewErrorOnce(),
+		files:       &storage.SandboxFiles{SandboxID: "test"},
+		metricsPath: t.TempDir() + "/metrics.fifo",
+	}
+	require.True(t, p.Started())
+	require.ErrorContains(t, p.Stop(ctx), "still exists after SIGKILL")
+	require.True(t, p.Started())
+	require.False(t, p.Exited())
+}
