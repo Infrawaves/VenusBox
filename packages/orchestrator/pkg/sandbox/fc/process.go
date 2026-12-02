@@ -967,6 +967,12 @@ func (p *Process) ExitInfo() *ExitInfo {
 	return p.exitInfo.Load()
 }
 
+// Started reports whether the Firecracker process was started. Exit never resolves for one
+// that was not.
+func (p *Process) Started() bool {
+	return p.cmd.Process != nil
+}
+
 func (p *Process) Stop(ctx context.Context) error {
 	if p.cmd.Process == nil {
 		return errors.New("fc process not started")

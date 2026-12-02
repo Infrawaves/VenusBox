@@ -42,6 +42,9 @@ func pmemTestLayer(c byte, uuid string) pmemLayer {
 	}
 }
 
+// fcExitedForTest stands for a Firecracker process that has exited, or was never started.
+func fcExitedForTest() bool { return true }
+
 // newPmemTestFactory writes plans to a static layers file and places the files of the layers
 // listed in present into the team layer directory.
 func newPmemTestFactory(t *testing.T, plans map[string]pmemPlan, present ...pmemLayer) (*Factory, *layerstore.StaticLayerStore) {
@@ -77,7 +80,7 @@ func TestNewPmemSource_Disabled(t *testing.T) {
 	assert.Nil(t, f.pmem)
 
 	cleanup := NewCleanup()
-	pmem, err := f.acquirePmem(t.Context(), cleanup, pmemTestRuntime)
+	pmem, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, fcExitedForTest)
 	require.NoError(t, err)
 	assert.Nil(t, pmem)
 	require.NoError(t, cleanup.Run(t.Context()))
@@ -93,7 +96,7 @@ func TestAcquirePmem_Static(t *testing.T) {
 	}, l0, l1)
 
 	cleanup := NewCleanup()
-	pmem, err := f.acquirePmem(t.Context(), cleanup, pmemTestRuntime)
+	pmem, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, fcExitedForTest)
 	require.NoError(t, err)
 	require.NotNil(t, pmem)
 	assert.Equal(t, 2, store.HolderCount())
@@ -127,7 +130,7 @@ func TestAcquirePmem_PartialFailure(t *testing.T) {
 	}, l0)
 
 	cleanup := NewCleanup()
-	pmem, err := f.acquirePmem(t.Context(), cleanup, pmemTestRuntime)
+	pmem, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, fcExitedForTest)
 	require.Error(t, err)
 	assert.Nil(t, pmem)
 	require.ErrorIs(t, err, layerstore.ErrLayerNotFound)
@@ -148,7 +151,7 @@ func TestAcquirePmem_TooMany(t *testing.T) {
 	f, store := newPmemTestFactory(t, map[string]pmemPlan{pmemTestTemplate: {Layers: layers}}, layers...)
 
 	cleanup := NewCleanup()
-	_, err := f.acquirePmem(t.Context(), cleanup, pmemTestRuntime)
+	_, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, fcExitedForTest)
 	require.ErrorIs(t, err, fc.ErrPmemDeviceLimit)
 	assert.Equal(t, 0, store.HolderCount(), "nothing is acquired")
 	require.NoError(t, cleanup.Run(t.Context()))
@@ -160,7 +163,7 @@ func TestAcquirePmem_UnknownTemplate(t *testing.T) {
 	l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
 	f, store := newPmemTestFactory(t, map[string]pmemPlan{"other-template": {Layers: []pmemLayer{l0}}}, l0)
 
-	pmem, err := f.acquirePmem(t.Context(), NewCleanup(), pmemTestRuntime)
+	pmem, err := f.acquirePmem(t.Context(), NewCleanup(), &Config{}, pmemTestRuntime, fcExitedForTest)
 	require.NoError(t, err)
 	assert.Nil(t, pmem)
 	assert.Equal(t, 0, store.HolderCount())
@@ -171,7 +174,7 @@ func TestAcquirePmem_EmptyLayers(t *testing.T) {
 
 	f, store := newPmemTestFactory(t, map[string]pmemPlan{pmemTestTemplate: {Layers: []pmemLayer{}}})
 
-	pmem, err := f.acquirePmem(t.Context(), NewCleanup(), pmemTestRuntime)
+	pmem, err := f.acquirePmem(t.Context(), NewCleanup(), &Config{}, pmemTestRuntime, fcExitedForTest)
 	require.NoError(t, err)
 	assert.Nil(t, pmem)
 	assert.Equal(t, 0, store.HolderCount())
@@ -192,10 +195,100 @@ func TestAcquirePmem_BadFile(t *testing.T) {
 			t.Parallel()
 
 			f := &Factory{pmem: newPmemSource(cfg.BuilderConfig{PmemStaticLayersFile: file})}
-			_, err := f.acquirePmem(t.Context(), NewCleanup(), pmemTestRuntime)
+			_, err := f.acquirePmem(t.Context(), NewCleanup(), &Config{}, pmemTestRuntime, fcExitedForTest)
 			require.Error(t, err)
 		})
 	}
+}
+
+// The build VM, sandboxes created from the template, and their resumes and reboots after a
+// pause all find the template's entry, although a paused sandbox runs under its snapshot ID.
+func TestAcquirePmem_StableTemplateKey(t *testing.T) {
+	t.Parallel()
+
+	build := pmemTestRuntime
+	build.SandboxType = sandboxtypes.SandboxTypeBuild
+	afterPause := pmemTestRuntime
+	afterPause.TemplateID = "snapshot-1"
+
+	for name, tc := range map[string]struct {
+		config  Config
+		runtime sandboxtypes.RuntimeMetadata
+	}{
+		// Template builds leave BaseTemplateID empty.
+		"build vm":             {config: Config{}, runtime: build},
+		"create from template": {config: Config{BaseTemplateID: pmemTestTemplate}, runtime: pmemTestRuntime},
+		// Resume and reboot of a paused sandbox both carry the snapshot ID as TemplateID.
+		"resume after pause": {config: Config{BaseTemplateID: pmemTestTemplate}, runtime: afterPause},
+		"reboot after pause": {config: Config{BaseTemplateID: pmemTestTemplate}, runtime: afterPause},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
+			f, store := newPmemTestFactory(t, map[string]pmemPlan{pmemTestTemplate: {Layers: []pmemLayer{l0}}}, l0)
+
+			cleanup := NewCleanup()
+			pmem, err := f.acquirePmem(t.Context(), cleanup, &tc.config, tc.runtime, fcExitedForTest)
+			require.NoError(t, err)
+			require.NotNil(t, pmem)
+			require.Len(t, pmem.Devices, 1)
+			assert.Equal(t, 1, store.HolderCount())
+
+			require.NoError(t, cleanup.Run(t.Context()))
+			assert.Equal(t, 0, store.HolderCount())
+		})
+	}
+}
+
+func TestPmemTemplateID(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, pmemTestTemplate, pmemTemplateID(&Config{}, pmemTestRuntime))
+	assert.Equal(t, "base-1", pmemTemplateID(&Config{BaseTemplateID: "base-1"}, pmemTestRuntime))
+}
+
+// A cold boot whose Create fails after the devices are attached and whose Stop then times out
+// even after SIGKILL leaves Firecracker running when cleanup runs: the layers stay held. Once
+// the process is gone a later release goes through.
+func TestAcquirePmem_KeepsLayersWhileFCRuns(t *testing.T) {
+	t.Parallel()
+
+	l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
+	l1 := pmemTestLayer('b', "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+	f, store := newPmemTestFactory(t, map[string]pmemPlan{
+		pmemTestTemplate: {Layers: []pmemLayer{l0, l1}},
+	}, l0, l1)
+
+	cleanup := NewCleanup()
+	pmem, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, func() bool { return false })
+	require.NoError(t, err)
+	require.NotNil(t, pmem)
+
+	require.NoError(t, cleanup.Run(t.Context()))
+	assert.Equal(t, 2, store.HolderCount(), "layers stay held while firecracker may still map them")
+}
+
+func TestReleasePmemLayer(t *testing.T) {
+	t.Parallel()
+
+	l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
+	f, store := newPmemTestFactory(t, map[string]pmemPlan{}, l0)
+	ref := layerstore.LayerRef{Scope: l0.Scope, Digest: l0.Digest, Length: l0.Length, LayerRowID: l0.LayerRowID}
+	handle, _, err := f.pmem.store.Acquire(t.Context(), ref, pmemHolder(pmemTestRuntime))
+	require.NoError(t, err)
+
+	require.NoError(t, releasePmemLayer(t.Context(), store, handle, func() bool { return false }, "sbx-1"))
+	assert.Equal(t, 1, store.HolderCount(), "kept while firecracker runs")
+
+	require.NoError(t, releasePmemLayer(t.Context(), store, handle, func() bool { return true }, "sbx-1"))
+	assert.Equal(t, 0, store.HolderCount(), "released once it has exited")
+}
+
+func TestFcGone(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, fcGone(nil), "no process was created")
 }
 
 func TestPmemHolder(t *testing.T) {

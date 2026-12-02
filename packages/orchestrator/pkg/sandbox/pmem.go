@@ -13,6 +13,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/layerstore"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
 
@@ -75,10 +76,24 @@ func newPmemSource(config cfg.BuilderConfig) *pmemSource {
 	}
 }
 
+// pmemTemplateID is the key of the sandbox's entry in the static layers file. A sandbox's
+// runtime template ID becomes the snapshot's ID once it is paused, while BaseTemplateID stays
+// the template it was created from; template builds leave BaseTemplateID empty and run under
+// the ID of the template being built. Either way the build VM, the sandboxes created from the
+// template, their resumes and their reboots all look up the same entry.
+func pmemTemplateID(config *Config, runtime sandboxtypes.RuntimeMetadata) string {
+	if config.BaseTemplateID != "" {
+		return config.BaseTemplateID
+	}
+
+	return runtime.TemplateID
+}
+
 // acquirePmem looks up the template's layers, acquires each of them and registers its release
 // on cleanup as soon as it succeeds, so a failure part way through releases what was taken.
-// It returns nil when pmem is off or the template has no entry.
-func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, runtime sandboxtypes.RuntimeMetadata) (*fc.PmemConfig, error) {
+// fcExited guards each release (see releasePmemLayer). It returns nil when pmem is off or the
+// template has no entry.
+func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, config *Config, runtime sandboxtypes.RuntimeMetadata, fcExited func() bool) (*fc.PmemConfig, error) {
 	if f.pmem == nil {
 		return nil, nil
 	}
@@ -89,13 +104,14 @@ func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, runtime san
 	}
 
 	// A template listed with no layers boots like one that is not listed at all.
-	plan, ok := plans[runtime.TemplateID]
+	templateID := pmemTemplateID(config, runtime)
+	plan, ok := plans[templateID]
 	if !ok || len(plan.Layers) == 0 {
 		return nil, nil
 	}
 
 	if len(plan.Layers) > fc.MaxPmemDevices {
-		return nil, fmt.Errorf("%w: template %s lists %d layers, at most %d", fc.ErrPmemDeviceLimit, runtime.TemplateID, len(plan.Layers), fc.MaxPmemDevices)
+		return nil, fmt.Errorf("%w: template %s lists %d layers, at most %d", fc.ErrPmemDeviceLimit, templateID, len(plan.Layers), fc.MaxPmemDevices)
 	}
 
 	root := plan.Root
@@ -112,7 +128,9 @@ func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, runtime san
 		if err != nil {
 			return nil, fmt.Errorf("acquire layer %d (%s/%s): %w", i, ref.Scope, ref.Digest, err)
 		}
-		cleanup.Add(ctx, func(context.Context) error { return f.pmem.store.Release(handle) })
+		cleanup.Add(ctx, func(ctx context.Context) error {
+			return releasePmemLayer(ctx, f.pmem.store, handle, fcExited, runtime.SandboxID)
+		})
 
 		devices = append(devices, fc.PmemDevice{
 			ID:          fmt.Sprintf("layer%d", i),
@@ -128,6 +146,25 @@ func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, runtime san
 		Layout:    plan.Layout,
 		Initramfs: plan.Initramfs,
 	}, nil
+}
+
+// releasePmemLayer releases a layer only once Firecracker is gone, since its pmem device maps
+// the layer file until then (W0 K6). A Stop that times out even after SIGKILL leaves FC
+// running; the layer then stays held and a warning is logged.
+func releasePmemLayer(ctx context.Context, store layerstore.LayerStore, handle layerstore.Handle, fcExited func() bool, sandboxID string) error {
+	if !fcExited() {
+		logger.L().Warn(ctx, "firecracker has not exited, keeping its pmem layer held", logger.WithSandboxID(sandboxID))
+
+		return nil
+	}
+
+	return store.Release(handle)
+}
+
+// fcGone reports whether no Firecracker process runs for p: it was never created or started,
+// or its leader has been reaped.
+func fcGone(p *fc.Process) bool {
+	return p == nil || !p.Started() || p.Exited()
 }
 
 // pmemHolder registers build VMs as build_vm under the build ID and everything else as a sandbox.

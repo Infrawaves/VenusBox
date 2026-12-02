@@ -1354,13 +1354,14 @@ func (f *Factory) CreateSandbox(
 	cgroupRemovalRegistered = true
 
 	var pmem *fc.PmemConfig
+	var fcHandle *fc.Process
 	if createOpts.pmem {
-		if pmem, err = f.acquirePmem(ctx, cleanup, runtime); err != nil {
+		if pmem, err = f.acquirePmem(ctx, cleanup, config, runtime, func() bool { return fcGone(fcHandle) }); err != nil {
 			return nil, err
 		}
 	}
 
-	fcHandle, err := fc.NewProcess(
+	fcHandle, err = fc.NewProcess(
 		ctx,
 		execCtx,
 		f.config,
@@ -1984,7 +1985,8 @@ func (f *Factory) ResumeSandbox(
 	cleanup.Add(ctx, cgroupHandle.Remove)
 	cgroupRemovalRegistered = true
 
-	pmem, err := f.acquirePmem(ctx, cleanup, runtime)
+	var fcHandle *fc.Process
+	pmem, err := f.acquirePmem(ctx, cleanup, config, runtime, func() bool { return fcGone(fcHandle) })
 	if err != nil {
 		return nil, err
 	}
