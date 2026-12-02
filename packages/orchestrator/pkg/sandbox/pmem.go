@@ -88,8 +88,9 @@ func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, runtime san
 		return nil, err
 	}
 
+	// A template listed with no layers boots like one that is not listed at all.
 	plan, ok := plans[runtime.TemplateID]
-	if !ok {
+	if !ok || len(plan.Layers) == 0 {
 		return nil, nil
 	}
 

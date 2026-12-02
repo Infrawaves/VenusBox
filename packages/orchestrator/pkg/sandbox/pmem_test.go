@@ -166,6 +166,17 @@ func TestAcquirePmem_UnknownTemplate(t *testing.T) {
 	assert.Equal(t, 0, store.HolderCount())
 }
 
+func TestAcquirePmem_EmptyLayers(t *testing.T) {
+	t.Parallel()
+
+	f, store := newPmemTestFactory(t, map[string]pmemPlan{pmemTestTemplate: {Layers: []pmemLayer{}}})
+
+	pmem, err := f.acquirePmem(t.Context(), NewCleanup(), pmemTestRuntime)
+	require.NoError(t, err)
+	assert.Nil(t, pmem)
+	assert.Equal(t, 0, store.HolderCount())
+}
+
 func TestAcquirePmem_BadFile(t *testing.T) {
 	t.Parallel()
 
