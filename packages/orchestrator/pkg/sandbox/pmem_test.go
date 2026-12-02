@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,8 +43,8 @@ func pmemTestLayer(c byte, uuid string) pmemLayer {
 	}
 }
 
-// fcExitedForTest stands for a Firecracker process that has exited, or was never started.
-func fcExitedForTest() bool { return true }
+// fcExitedForTest stands for a Firecracker process that was never started.
+func fcExitedForTest() <-chan struct{} { return nil }
 
 // newPmemTestFactory writes plans to a static layers file and places the files of the layers
 // listed in present into the team layer directory.
@@ -251,7 +252,7 @@ func TestPmemTemplateID(t *testing.T) {
 // A cold boot whose Create fails after the devices are attached and whose Stop then times out
 // even after SIGKILL leaves Firecracker running when cleanup runs: the layers stay held. Once
 // the process is gone a later release goes through.
-func TestAcquirePmem_KeepsLayersWhileFCRuns(t *testing.T) {
+func TestAcquirePmem_ReleasesAfterFCExits(t *testing.T) {
 	t.Parallel()
 
 	l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
@@ -260,13 +261,18 @@ func TestAcquirePmem_KeepsLayersWhileFCRuns(t *testing.T) {
 		pmemTestTemplate: {Layers: []pmemLayer{l0, l1}},
 	}, l0, l1)
 
+	exited := make(chan struct{})
 	cleanup := NewCleanup()
-	pmem, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, func() bool { return false })
+	pmem, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, func() <-chan struct{} { return exited })
 	require.NoError(t, err)
 	require.NotNil(t, pmem)
 
 	require.NoError(t, cleanup.Run(t.Context()))
 	assert.Equal(t, 2, store.HolderCount(), "layers stay held while firecracker may still map them")
+
+	close(exited)
+	assert.Eventually(t, func() bool { return store.HolderCount() == 0 }, 5*time.Second, 10*time.Millisecond,
+		"released once firecracker exits, without another cleanup")
 }
 
 func TestReleasePmemLayer(t *testing.T) {
@@ -275,20 +281,27 @@ func TestReleasePmemLayer(t *testing.T) {
 	l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
 	f, store := newPmemTestFactory(t, map[string]pmemPlan{}, l0)
 	ref := layerstore.LayerRef{Scope: l0.Scope, Digest: l0.Digest, Length: l0.Length, LayerRowID: l0.LayerRowID}
-	handle, _, err := f.pmem.store.Acquire(t.Context(), ref, pmemHolder(pmemTestRuntime))
-	require.NoError(t, err)
 
-	require.NoError(t, releasePmemLayer(t.Context(), store, handle, func() bool { return false }, "sbx-1"))
-	assert.Equal(t, 1, store.HolderCount(), "kept while firecracker runs")
+	acquire := func() layerstore.Handle {
+		h, _, err := f.pmem.store.Acquire(t.Context(), ref, pmemHolder(pmemTestRuntime))
+		require.NoError(t, err)
 
-	require.NoError(t, releasePmemLayer(t.Context(), store, handle, func() bool { return true }, "sbx-1"))
-	assert.Equal(t, 0, store.HolderCount(), "released once it has exited")
+		return h
+	}
+
+	require.NoError(t, releasePmemLayer(t.Context(), store, acquire(), nil, "sbx-1"))
+	assert.Equal(t, 0, store.HolderCount(), "released at once when firecracker never started")
+
+	done := make(chan struct{})
+	close(done)
+	require.NoError(t, releasePmemLayer(t.Context(), store, acquire(), done, "sbx-1"))
+	assert.Equal(t, 0, store.HolderCount(), "released at once when firecracker has exited")
 }
 
-func TestFcGone(t *testing.T) {
+func TestFcExitWait(t *testing.T) {
 	t.Parallel()
 
-	assert.True(t, fcGone(nil), "no process was created")
+	assert.Nil(t, fcExitWait(nil), "no process was created")
 }
 
 func TestPmemHolder(t *testing.T) {

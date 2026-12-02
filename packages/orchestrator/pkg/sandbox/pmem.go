@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sync"
 
+	"go.uber.org/zap"
+
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/layerstore"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
@@ -91,9 +93,9 @@ func pmemTemplateID(config *Config, runtime sandboxtypes.RuntimeMetadata) string
 
 // acquirePmem looks up the template's layers, acquires each of them and registers its release
 // on cleanup as soon as it succeeds, so a failure part way through releases what was taken.
-// fcExited guards each release (see releasePmemLayer). It returns nil when pmem is off or the
+// fcExit guards each release (see releasePmemLayer). It returns nil when pmem is off or the
 // template has no entry.
-func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, config *Config, runtime sandboxtypes.RuntimeMetadata, fcExited func() bool) (*fc.PmemConfig, error) {
+func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, config *Config, runtime sandboxtypes.RuntimeMetadata, fcExit func() <-chan struct{}) (*fc.PmemConfig, error) {
 	if f.pmem == nil {
 		return nil, nil
 	}
@@ -129,7 +131,7 @@ func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, config *Con
 			return nil, fmt.Errorf("acquire layer %d (%s/%s): %w", i, ref.Scope, ref.Digest, err)
 		}
 		cleanup.Add(ctx, func(ctx context.Context) error {
-			return releasePmemLayer(ctx, f.pmem.store, handle, fcExited, runtime.SandboxID)
+			return releasePmemLayer(ctx, f.pmem.store, handle, fcExit(), runtime.SandboxID)
 		})
 
 		devices = append(devices, fc.PmemDevice{
@@ -149,22 +151,39 @@ func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, config *Con
 }
 
 // releasePmemLayer releases a layer only once Firecracker is gone, since its pmem device maps
-// the layer file until then (W0 K6). A Stop that times out even after SIGKILL leaves FC
-// running; the layer then stays held and a warning is logged.
-func releasePmemLayer(ctx context.Context, store layerstore.LayerStore, handle layerstore.Handle, fcExited func() bool, sandboxID string) error {
-	if !fcExited() {
-		logger.L().Warn(ctx, "firecracker has not exited, keeping its pmem layer held", logger.WithSandboxID(sandboxID))
+// the layer file until then (W0 K6). fcExit is nil when no Firecracker process was started,
+// otherwise it closes when the process has been reaped. A Stop that times out even after
+// SIGKILL leaves FC running; the release then waits in the background for it to exit.
+func releasePmemLayer(ctx context.Context, store layerstore.LayerStore, handle layerstore.Handle, fcExit <-chan struct{}, sandboxID string) error {
+	if fcExit == nil {
+		return store.Release(handle)
+	}
 
+	select {
+	case <-fcExit:
+		return store.Release(handle)
+	default:
+	}
+
+	logger.L().Warn(ctx, "firecracker has not exited, releasing its pmem layer once it does", logger.WithSandboxID(sandboxID))
+	go func() {
+		<-fcExit
+		if err := store.Release(handle); err != nil {
+			logger.L().Error(context.WithoutCancel(ctx), "failed to release pmem layer after firecracker exited", logger.WithSandboxID(sandboxID), zap.Error(err))
+		}
+	}()
+
+	return nil
+}
+
+// fcExitWait returns the channel that closes when p's Firecracker process has been reaped,
+// or nil when no process was created or started.
+func fcExitWait(p *fc.Process) <-chan struct{} {
+	if p == nil || !p.Started() {
 		return nil
 	}
 
-	return store.Release(handle)
-}
-
-// fcGone reports whether no Firecracker process runs for p: it was never created or started,
-// or its leader has been reaped.
-func fcGone(p *fc.Process) bool {
-	return p == nil || !p.Started() || p.Exited()
+	return p.Exit.Done()
 }
 
 // pmemHolder registers build VMs as build_vm under the build ID and everything else as a sandbox.

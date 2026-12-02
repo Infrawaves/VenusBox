@@ -1356,7 +1356,7 @@ func (f *Factory) CreateSandbox(
 	var pmem *fc.PmemConfig
 	var fcHandle *fc.Process
 	if createOpts.pmem {
-		if pmem, err = f.acquirePmem(ctx, cleanup, config, runtime, func() bool { return fcGone(fcHandle) }); err != nil {
+		if pmem, err = f.acquirePmem(ctx, cleanup, config, runtime, func() <-chan struct{} { return fcExitWait(fcHandle) }); err != nil {
 			return nil, err
 		}
 	}
@@ -1986,7 +1986,7 @@ func (f *Factory) ResumeSandbox(
 	cgroupRemovalRegistered = true
 
 	var fcHandle *fc.Process
-	pmem, err := f.acquirePmem(ctx, cleanup, config, runtime, func() bool { return fcGone(fcHandle) })
+	pmem, err := f.acquirePmem(ctx, cleanup, config, runtime, func() <-chan struct{} { return fcExitWait(fcHandle) })
 	if err != nil {
 		return nil, err
 	}

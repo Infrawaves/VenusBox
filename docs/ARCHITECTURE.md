@@ -361,7 +361,8 @@ Key mechanisms (all under `pkg/sandbox/`):
   boot (template build, filesystem-only reboot) attaches the devices through the FC API; a resume
   only creates the links, and `loadSnapshot` reopens the devices recorded in the snapshot. Each
   layer is acquired from `pkg/layerstore` before Firecracker starts and released by the sandbox's
-  cleanup once Firecracker has exited; if Stop cannot confirm the exit, the layer stays held.
+  cleanup once Firecracker has exited; if Stop cannot confirm the exit, the release waits in
+  the background until the process is reaped.
   Templates not in the file, or with no layers, boot exactly as before. For now the layer list
   comes from that file instead of template metadata, the layer store only checks that pre-placed
   files exist (nothing builds, downloads or verifies layers), and the list is not part of the
