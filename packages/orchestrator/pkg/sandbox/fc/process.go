@@ -199,6 +199,11 @@ type Process struct {
 	// metricsLineMs is the utc_timestamp_ms of the last line it ingested.
 	balloonAccum  atomic.Pointer[BalloonMetricsSnapshot]
 	metricsLineMs atomic.Int64
+
+	// pmem is the layer list attached on cold boot; nil is none.
+	pmem *PmemConfig
+	// initrdPath is the cold boot's InitrdPath; empty is no initramfs.
+	initrdPath string
 }
 
 func validateFirecrackerBinary(versions Config, config cfg.BuilderConfig) error {
@@ -227,15 +232,20 @@ func NewProcess(
 	versions Config,
 	rootfsProvider rootfs.Provider,
 	rootfsPaths RootfsPaths,
+	pmem *PmemConfig,
 ) (*Process, error) {
 	ctx, childSpan := tracer.Start(ctx, "initialize-fc", trace.WithAttributes(
 		attribute.Int("sandbox.slot.index", slot.Idx),
 	))
 	defer childSpan.End()
 
+	if err := pmem.validate(versions, config, rootfsPaths); err != nil {
+		return nil, err
+	}
+
 	// Build the firecracker start script and get computed paths
 	startBuilder := NewStartScriptBuilder(config)
-	startScript, err := startBuilder.Build(versions, files, rootfsPaths, slot.NamespaceID())
+	startScript, err := startBuilder.Build(versions, files, rootfsPaths, slot.NamespaceID(), pmem)
 	if err != nil {
 		return nil, err
 	}
@@ -277,6 +287,9 @@ func NewProcess(
 
 		kernelPath: startScript.KernelPath,
 		rootfsPath: startScript.RootfsPath,
+
+		pmem:       pmem,
+		initrdPath: startScript.InitrdPath,
 	}
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -438,8 +451,10 @@ func (p *Process) Create(
 
 	// IPv4 configuration - format: [local_ip]::[gateway_ip]:[netmask]:hostname:iface:dhcp_option:[dns]
 	ipv4 := fmt.Sprintf("%s::%s:%s:instance:%s:off:%s", p.slot.NamespaceIP(), p.slot.TapIPString(), p.slot.TapMaskString(), p.slot.VpeerName(), p.slot.TapName())
-	kernelArgs := buildKernelArgs(ipv4, options).String()
-	err = p.client.setBootSource(ctx, kernelArgs, p.kernelPath)
+	args := buildKernelArgs(ipv4, options)
+	p.pmem.applyKernelArgs(args)
+	kernelArgs := args.String()
+	err = p.client.setBootSource(ctx, kernelArgs, p.kernelPath, p.initrdPath)
 	if err != nil {
 		fcStopErr := p.Stop(ctx)
 
@@ -471,6 +486,13 @@ func (p *Process) Create(
 		return errors.Join(fmt.Errorf("error setting fc drivers config: %w", err), fcStopErr)
 	}
 	telemetry.ReportEvent(ctx, "set fc drivers config")
+
+	err = p.setPmemDevices(ctx)
+	if err != nil {
+		fcStopErr := p.Stop(ctx)
+
+		return errors.Join(fmt.Errorf("error setting fc pmem devices: %w", err), fcStopErr)
+	}
 
 	err = p.client.setNetworkInterface(ctx, p.slot.VpeerName(), p.slot.TapName(), p.slot.TapMAC(), buildRateLimiter(txRateLimit))
 	if err != nil {

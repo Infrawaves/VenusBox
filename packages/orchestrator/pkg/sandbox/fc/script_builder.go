@@ -28,6 +28,8 @@ type startScriptArgs struct {
 	NamespaceID       string
 	FirecrackerPath   string
 	FirecrackerSocket string
+
+	PmemLinks []startScriptLink
 }
 
 // StartScriptResult contains the generated script and computed paths
@@ -40,6 +42,9 @@ type StartScriptResult struct {
 
 	// KernelPath is the computed kernel path
 	KernelPath string
+
+	// InitrdPath is the boot source initramfs path; empty when there is none
+	InitrdPath string
 }
 
 const startScriptV1 = `mount --make-rprivate / &&
@@ -59,7 +64,8 @@ ln -s {{ .HostRootfsPath }} {{ .SandboxDir }}/{{ .SandboxRootfsFile }} &&
 
 mkdir -p {{ .SandboxDir }}/{{ .SandboxKernelDir }} &&
 ln -s {{ .HostKernelPath }} {{ .SandboxDir }}/{{ .SandboxKernelDir }}/{{ .SandboxKernelFile }} &&
-
+{{ range .PmemLinks }}mkdir -p {{ .Dir }} && ln -s {{ .Target }} {{ .Link }} &&
+{{ end }}
 ip netns exec {{ .NamespaceID }} {{ .FirecrackerPath }} --api-sock {{ .FirecrackerSocket }}`
 
 // StartScriptBuilder handles the creation and execution of firecracker start scripts
@@ -135,8 +141,10 @@ func (sb *StartScriptBuilder) Build(
 	files *storage.SandboxFiles,
 	rootfsPaths RootfsPaths,
 	namespaceID string,
+	pmem *PmemConfig,
 ) (*StartScriptResult, error) {
 	args := sb.buildArgs(versions, files, rootfsPaths, namespaceID)
+	args.PmemLinks = pmem.links(versions, sb.builderConfig)
 
 	script, err := sb.GenerateScript(args, rootfsPaths)
 	if err != nil {
@@ -150,6 +158,7 @@ func (sb *StartScriptBuilder) Build(
 		Value:      script,
 		RootfsPath: rootfsPath,
 		KernelPath: kernelPath,
+		InitrdPath: pmem.initrdPath(versions, sb.builderConfig),
 	}, nil
 }
 

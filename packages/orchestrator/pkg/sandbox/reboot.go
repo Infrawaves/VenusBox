@@ -324,6 +324,7 @@ func (f *Factory) RebootSandbox(
 		apiConfigToStore,
 		preBoot,
 		WithDeferredMarkRunning(),
+		WithPmemLayers(),
 		withNetworkAssignReason(NetworkAssignReasonReboot),
 		withEndAt(endAt),
 	)

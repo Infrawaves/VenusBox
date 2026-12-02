@@ -38,6 +38,9 @@ type BuilderConfig struct {
 
 	Provider string `env:"PROVIDER" envDefault:"gcp"`
 
+	// PmemStaticLayersFile is the W2 test-only pmem layer list (JSON keyed by template ID); empty turns pmem off.
+	PmemStaticLayersFile string `env:"PMEM_STATIC_LAYERS_FILE"`
+
 	StorageConfig storage.Config
 	NetworkConfig network.Config
 }

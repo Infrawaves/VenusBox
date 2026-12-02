@@ -1,0 +1,145 @@
+//go:build linux
+
+package sandbox
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/layerstore"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
+)
+
+// pmemPlatformLayersDir is where platform (tool) layers are provisioned, like /fc-kernels (W0 K9).
+const pmemPlatformLayersDir = "/fc-tool-layers"
+
+// pmemSource is where a sandbox's pmem layer list comes from. For now it is a static file on
+// the node (PMEM_STATIC_LAYERS_FILE) served by layerstore.StaticLayerStore; template metadata
+// and the real store replace both later without changing acquirePmem's signature.
+type pmemSource struct {
+	store      layerstore.LayerStore
+	sandboxDir string
+	// plans reads the file once, on first use.
+	plans func() (map[string]pmemPlan, error)
+}
+
+// pmemPlan is the layer list of one template in the static file, which is keyed by template ID.
+type pmemPlan struct {
+	// Root is ext4 or overlay; empty is ext4.
+	Root      string      `json:"root"`
+	Layout    int         `json:"layout,omitempty"`
+	Initramfs bool        `json:"initramfs"`
+	Layers    []pmemLayer `json:"layers"`
+}
+
+type pmemLayer struct {
+	Scope      string `json:"scope"`
+	Digest     string `json:"digest"`
+	Length     int64  `json:"length"`
+	LayerRowID string `json:"layer_row_id"`
+	FsUUID     string `json:"fs_uuid"`
+}
+
+// newPmemSource returns nil when no static layer file is configured, which turns pmem off.
+func newPmemSource(config cfg.BuilderConfig) *pmemSource {
+	path := config.PmemStaticLayersFile
+	if path == "" {
+		return nil
+	}
+
+	return &pmemSource{
+		store: layerstore.NewStaticLayerStore(layerstore.Paths{
+			TeamRoot:     filepath.Join(config.StorageConfig.TemplateCacheDir, "shared-layers"),
+			PlatformRoot: pmemPlatformLayersDir,
+		}),
+		sandboxDir: config.SandboxDir,
+		plans: sync.OnceValues(func() (map[string]pmemPlan, error) {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return nil, fmt.Errorf("read pmem static layers file: %w", err)
+			}
+
+			var plans map[string]pmemPlan
+			if err := json.Unmarshal(data, &plans); err != nil {
+				return nil, fmt.Errorf("parse pmem static layers file %s: %w", path, err)
+			}
+
+			return plans, nil
+		}),
+	}
+}
+
+// acquirePmem looks up the template's layers, acquires each of them and registers its release
+// on cleanup as soon as it succeeds, so a failure part way through releases what was taken.
+// It returns nil when pmem is off or the template has no entry.
+func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, runtime sandboxtypes.RuntimeMetadata) (*fc.PmemConfig, error) {
+	if f.pmem == nil {
+		return nil, nil
+	}
+
+	plans, err := f.pmem.plans()
+	if err != nil {
+		return nil, err
+	}
+
+	plan, ok := plans[runtime.TemplateID]
+	if !ok {
+		return nil, nil
+	}
+
+	if len(plan.Layers) > fc.MaxPmemDevices {
+		return nil, fmt.Errorf("%w: template %s lists %d layers, at most %d", fc.ErrPmemDeviceLimit, runtime.TemplateID, len(plan.Layers), fc.MaxPmemDevices)
+	}
+
+	root := plan.Root
+	if root == "" {
+		root = fc.PmemRootExt4
+	}
+
+	holder := pmemHolder(runtime)
+	devices := make([]fc.PmemDevice, 0, len(plan.Layers))
+	for i, l := range plan.Layers {
+		ref := layerstore.LayerRef{Scope: l.Scope, Digest: l.Digest, Length: l.Length, LayerRowID: l.LayerRowID}
+
+		handle, hostPath, err := f.pmem.store.Acquire(ctx, ref, holder)
+		if err != nil {
+			return nil, fmt.Errorf("acquire layer %d (%s/%s): %w", i, ref.Scope, ref.Digest, err)
+		}
+		cleanup.Add(ctx, func(context.Context) error { return f.pmem.store.Release(handle) })
+
+		devices = append(devices, fc.PmemDevice{
+			ID:          fmt.Sprintf("layer%d", i),
+			SandboxPath: layerstore.SandboxPath(f.pmem.sandboxDir, ref),
+			HostPath:    hostPath,
+			FsUUID:      l.FsUUID,
+		})
+	}
+
+	return &fc.PmemConfig{
+		Devices:   devices,
+		Root:      root,
+		Layout:    plan.Layout,
+		Initramfs: plan.Initramfs,
+	}, nil
+}
+
+// pmemHolder registers build VMs as build_vm under the build ID and everything else as a sandbox.
+func pmemHolder(runtime sandboxtypes.RuntimeMetadata) layerstore.Holder {
+	if runtime.SandboxType == sandboxtypes.SandboxTypeBuild {
+		return layerstore.Holder{Kind: layerstore.HolderBuildVM, ID: runtime.BuildID, ExecutionID: runtime.ExecutionID}
+	}
+
+	return layerstore.Holder{Kind: layerstore.HolderSandbox, ID: runtime.SandboxID, ExecutionID: runtime.ExecutionID}
+}
+
+// WithPmemLayers makes CreateSandbox attach the template's pmem layers. Only template-build
+// layer boots and reboots pass it; the BusyBox provisioning boot stays as it is.
+func WithPmemLayers() CreateOption {
+	return func(o *createOptions) { o.pmem = true }
+}

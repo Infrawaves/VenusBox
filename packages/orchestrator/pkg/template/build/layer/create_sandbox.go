@@ -170,6 +170,7 @@ func (cs *CreateSandbox) Sandbox(
 		},
 		nil,
 		preBootFn,
+		sandbox.WithPmemLayers(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create sandbox: %w", err)
