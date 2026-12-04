@@ -93,6 +93,53 @@ func ValidateCmdlineArgs(args map[string]string) error {
 // is the host's; a variable only so tests can boot the other one.
 var hostArch = runtime.GOARCH
 
+// swiotlbMinMemoryMB is the guest RAM size above which an x86 guest kernel reserves a
+// SWIOTLB bounce buffer. Firecracker keeps 3-4 GiB of the guest physical address space
+// for MMIO, so only a guest with more than 3072 MiB has RAM above 4 GiB.
+const swiotlbMinMemoryMB = 3072
+
+// WithSwiotlbNoforce returns args with swiotlb=noforce added when the guest boots on x86
+// with more than 3072 MiB of RAM, and args unchanged otherwise. args itself is never
+// modified. A swiotlb value already in args wins.
+//
+// Such a guest reserves a 64 MiB SWIOTLB bounce buffer at boot and zeroes it, so the host
+// backs all of it, yet nothing ever uses it: no Firecracker virtio device negotiates
+// VIRTIO_F_ACCESS_PLATFORM, so the virtio drivers bypass the DMA API and put guest
+// physical addresses straight into the rings. noforce skips the allocation. Guests at or
+// below 3072 MiB never allocate it, so they keep the default.
+//
+//   - Never for a confidential guest (AMD SEV-SNP, Intel TDX): every DMA of an encrypted
+//     guest must bounce, and noforce leaves it bouncing with no buffer, so all device IO
+//     fails. E2B does not run such guests today.
+//   - noforce, not iommu=off: iommu=off frees the same memory but also changes the rest of
+//     the x86 IOMMU setup.
+//   - noforce, not swiotlb=<size>: a small buffer frees 2 MiB less and adds a buffer-full
+//     failure mode.
+//   - Re-verify before a Firecracker upgrade or a new device (vIOMMU, PCI passthrough):
+//     the premise is that no device negotiates VIRTIO_F_ACCESS_PLATFORM (feature bit 33
+//     in the guest's /sys/bus/virtio/devices/*/features). If one does, its IO fails with
+//     "DMA addr ... overflow (mask ...)" or "swiotlb buffer is full" in the guest log.
+//
+// amd64 only: the 4 GiB boundary and the measurements behind this are x86.
+func WithSwiotlbNoforce(args map[string]string, memoryMB int64) map[string]string {
+	return withSwiotlbNoforceFor(hostArch, args, memoryMB)
+}
+
+func withSwiotlbNoforceFor(arch string, args map[string]string, memoryMB int64) map[string]string {
+	if arch != "amd64" || memoryMB <= swiotlbMinMemoryMB {
+		return args
+	}
+	if _, set := args["swiotlb"]; set {
+		return args
+	}
+
+	out := make(map[string]string, len(args)+1)
+	maps.Copy(out, args)
+	out["swiotlb"] = "noforce"
+
+	return out
+}
+
 // buildKernelArgs assembles the guest kernel command line for a boot.
 //
 // ipv4 is the pre-formatted `ip=` value; everything else is derived from options.

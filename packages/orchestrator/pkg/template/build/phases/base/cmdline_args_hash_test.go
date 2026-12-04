@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/buildcontext"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/storage/cache"
@@ -90,4 +91,20 @@ func TestCmdlineArgsCacheKey(t *testing.T) {
 			assert.Equal(t, want, testLayerKey(cmdlineContext(map[string]string{"a": "b", "nokaslr": "", "psi": "1"})))
 		}
 	})
+}
+
+// guest-swiotlb-noforce reaches the key through the cmdline args it is merged into, so
+// turning it on rotates the key of a large template and turning it off returns it.
+func TestSwiotlbNoforceCacheKey(t *testing.T) {
+	t.Parallel()
+
+	args := fc.WithSwiotlbNoforce(nil, 4096)
+	if args == nil {
+		t.Skip("swiotlb=noforce applies to amd64 hosts only")
+	}
+
+	off := testLayerKey(cmdlineContext(nil))
+	on := testLayerKey(cmdlineContext(args))
+	assert.NotEqual(t, off, on, "turning the flag on must not reuse layers built without it")
+	assert.Equal(t, legacyLayerKey(), off, "off must keep the key existing layers are under")
 }

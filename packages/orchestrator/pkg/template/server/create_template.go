@@ -137,6 +137,7 @@ func (s *ServerStore) TemplateCreate(ctx context.Context, templateRequest *templ
 
 		cmdlineArgs = nil
 	}
+	cmdlineArgs = withSwiotlbNoforce(ctx, s.featureFlags, cmdlineArgs, int64(cfg.GetMemoryMB()))
 
 	fcInfo, err := fcversion.New(firecrackerVersion)
 	if err != nil {
@@ -367,4 +368,16 @@ func resolveFreeDiskSizeMB(cfg *templatemanager.TemplateConfig) int64 {
 	}
 
 	return int64(cfg.GetDiskSizeMB())
+}
+
+// withSwiotlbNoforce merges swiotlb=noforce into the build's cmdline args when the
+// guest-swiotlb-noforce flag is on (see fc.WithSwiotlbNoforce for when it applies).
+// Merged here rather than at boot so it travels with the args the flag above produced:
+// into the base-layer cache key, the template metadata and a filesystem-only reboot.
+func withSwiotlbNoforce(ctx context.Context, flags *featureflags.Client, args map[string]string, memoryMB int64) map[string]string {
+	if !flags.BoolFlag(ctx, featureflags.GuestSwiotlbNoforceFlag) {
+		return args
+	}
+
+	return fc.WithSwiotlbNoforce(args, memoryMB)
 }
