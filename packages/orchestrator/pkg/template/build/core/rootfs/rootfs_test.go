@@ -167,6 +167,8 @@ func TestAdditionalOCILayers(t *testing.T) {
 		assert.Contains(t, openrcEnvd, "#!/sbin/openrc-run")
 		assert.Contains(t, openrcEnvd, "supervisor=supervise-daemon")
 		assert.Contains(t, openrcEnvd, "GOMEMLIMIT=50MiB")
+		// OpenRC has no tmpfiles pass, so the service sets the root disk readahead itself.
+		assert.Contains(t, openrcEnvd, "echo 16 > /sys/block/vda/queue/read_ahead_kb")
 		assert.Equal(t, "e2b.local", actualFiles["etc/hostname"])
 		assert.Equal(t, "nameserver 8.8.8.8", actualFiles["etc/resolv.conf"])
 
