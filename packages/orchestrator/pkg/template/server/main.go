@@ -57,6 +57,9 @@ type ServerStore struct {
 	activeBuilds atomic.Int64    // counter for active builds (for debugging)
 
 	closers []closeable
+
+	// pmemStatic is the pmem layout source of from-image builds; nil when none is configured.
+	pmemStatic *pmemStaticLayers
 }
 
 func New(
@@ -107,6 +110,11 @@ func New(
 		}
 		logger.Error(ctx, "envd for template builds is unresolvable — every template build on this node will fail until it is fixed", zap.Error(envdErr))
 		telemetry.ReportCriticalError(ctx, "envd for template builds is unresolvable", envdErr)
+	}
+
+	pmemStatic, err := loadPmemStaticLayers(config.BuilderConfig)
+	if err != nil {
+		return nil, err
 	}
 
 	closers := make([]closeable, 0)
@@ -160,6 +168,7 @@ func New(
 		buildStorage:    buildPersistence,
 		wg:              &sync.WaitGroup{},
 		closers:         closers,
+		pmemStatic:      pmemStatic,
 	}
 
 	return store, nil

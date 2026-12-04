@@ -930,7 +930,7 @@ type Factory struct {
 	// resume, so nothing else can tell them apart.
 	swapEnvdBinary func(ctx context.Context, rootfsPath, srcPath string) (rootfs.SwapResult, error)
 
-	// pmem is the source of pmem layer lists; nil turns pmem off.
+	// pmem attaches the pmem layers a template's metadata lists.
 	pmem *pmemSource
 }
 
@@ -1356,7 +1356,7 @@ func (f *Factory) CreateSandbox(
 	var pmem *fc.PmemConfig
 	var fcHandle *fc.Process
 	if createOpts.pmem {
-		if pmem, err = f.acquirePmem(ctx, cleanup, config, runtime, func() <-chan struct{} { return fcExitWait(fcHandle) }); err != nil {
+		if pmem, err = f.acquireTemplatePmem(ctx, cleanup, config, runtime, template, func() <-chan struct{} { return fcExitWait(fcHandle) }); err != nil {
 			return nil, err
 		}
 	}
@@ -1986,7 +1986,7 @@ func (f *Factory) ResumeSandbox(
 	cgroupRemovalRegistered = true
 
 	var fcHandle *fc.Process
-	pmem, err := f.acquirePmem(ctx, cleanup, config, runtime, func() <-chan struct{} { return fcExitWait(fcHandle) })
+	pmem, err := f.acquirePmem(ctx, cleanup, config, runtime, meta, t.Files().BuildID, func() <-chan struct{} { return fcExitWait(fcHandle) })
 	if err != nil {
 		return nil, err
 	}

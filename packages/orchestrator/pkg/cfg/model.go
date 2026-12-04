@@ -38,7 +38,8 @@ type BuilderConfig struct {
 
 	Provider string `env:"PROVIDER" envDefault:"gcp"`
 
-	// PmemStaticLayersFile is the W2 test-only pmem layer list (JSON keyed by template ID); empty turns pmem off.
+	// PmemStaticLayersFile is the pmem layout of from-image builds (JSON keyed by template ID), read by
+	// template-manager only; the layout then travels in template metadata. Removed once W9 builds layers.
 	PmemStaticLayersFile string `env:"PMEM_STATIC_LAYERS_FILE"`
 
 	StorageConfig storage.Config

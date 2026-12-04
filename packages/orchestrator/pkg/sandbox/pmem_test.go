@@ -3,7 +3,7 @@
 package sandbox
 
 import (
-	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,48 +17,74 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/layerstore"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
+	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
 )
 
 const (
-	pmemTestTeam     = "team-1"
-	pmemTestTemplate = "tmpl-1"
+	pmemTestTeam   = "team-1"
+	pmemTestBuild  = "11111111-0000-0000-0000-000000000001"
+	pmemTestKernel = "vmlinux-6.1.158-pmem"
 )
 
 var pmemTestRuntime = sandboxtypes.RuntimeMetadata{
-	TemplateID:  pmemTestTemplate,
+	TemplateID:  "tmpl-1",
 	SandboxID:   "sbx-1",
 	ExecutionID: "exec-1",
 	BuildID:     "build-1",
 	SandboxType: sandboxtypes.SandboxTypeSandbox,
 }
 
-func pmemTestLayer(c byte, uuid string) pmemLayer {
-	return pmemLayer{
-		Scope:      pmemTestTeam,
-		Digest:     strings.Repeat(string(c), 64),
-		Length:     layerstore.LayerAlignment,
-		LayerRowID: "row-" + string(c),
-		FsUUID:     uuid,
+var pmemTestConfig = &Config{FirecrackerConfig: fc.Config{KernelVersion: pmemTestKernel}}
+
+func pmemTestLayer(i int, c byte) metadata.PmemLayer {
+	role := metadata.PmemLayerRoleDelta
+	if i == 0 {
+		role = metadata.PmemLayerRoleBase
+	}
+
+	return metadata.PmemLayer{
+		Digest:        strings.Repeat(string(c), 64),
+		Length:        layerstore.LayerAlignment,
+		Role:          role,
+		Scope:         pmemTestTeam,
+		FormatVersion: metadata.PmemLayerFormatVersion,
+		LayerRowID:    "row-" + string(c),
+		DeviceID:      metadata.PmemDeviceID(i),
+		FsUUID:        fmt.Sprintf("11111111-2222-3333-4444-%012x", i),
+	}
+}
+
+// pmemTestMeta is metadata of pmemTestBuild listing n layers.
+func pmemTestMeta(n int) metadata.Template {
+	layout := &metadata.PmemLayout{
+		RootFormat:         metadata.PmemRootFormatErofs,
+		Initramfs:          &metadata.PmemInitramfs{Version: pmemTestKernel, Digest: strings.Repeat("f", 64)},
+		WritableDiskLayout: metadata.PmemWritableDiskLayoutV1,
+	}
+	for i := range n {
+		layout.Layers = append(layout.Layers, pmemTestLayer(i, "abcdef0123"[i]))
+	}
+
+	return metadata.Template{
+		Version:  metadata.CurrentVersion,
+		Template: metadata.TemplateMetadata{BuildID: pmemTestBuild, KernelVersion: pmemTestKernel},
+		Pmem:     layout,
 	}
 }
 
 // fcExitedForTest stands for a Firecracker process that was never started.
 func fcExitedForTest() <-chan struct{} { return nil }
 
-// newPmemTestFactory writes plans to a static layers file and places the files of the layers
-// listed in present into the team layer directory.
-func newPmemTestFactory(t *testing.T, plans map[string]pmemPlan, present ...pmemLayer) (*Factory, *layerstore.StaticLayerStore) {
+// newPmemTestFactory places the files of the layers listed in present into the team layer
+// directory of a fresh factory.
+func newPmemTestFactory(t *testing.T, present ...metadata.PmemLayer) (*Factory, *layerstore.StaticLayerStore) {
 	t.Helper()
 
-	dir := t.TempDir()
-	file := filepath.Join(dir, "layers.json")
-	data, err := json.Marshal(plans)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(file, data, 0o644))
-
-	config := cfg.BuilderConfig{SandboxDir: "/fc-vm", PmemStaticLayersFile: file}
-	config.StorageConfig.TemplateCacheDir = filepath.Join(dir, "template-cache")
+	config := cfg.BuilderConfig{SandboxDir: "/fc-vm"}
+	config.StorageConfig.TemplateCacheDir = filepath.Join(t.TempDir(), "template-cache")
 
 	for _, l := range present {
 		path := filepath.Join(config.StorageConfig.TemplateCacheDir, "shared-layers", l.Scope, l.Digest+".erofs")
@@ -67,49 +93,55 @@ func newPmemTestFactory(t *testing.T, plans map[string]pmemPlan, present ...pmem
 	}
 
 	f := &Factory{pmem: newPmemSource(config)}
-	require.NotNil(t, f.pmem)
 	store, ok := f.pmem.store.(*layerstore.StaticLayerStore)
 	require.True(t, ok)
 
 	return f, store
 }
 
-func TestNewPmemSource_Disabled(t *testing.T) {
+func TestMaxPmemLayersMatchesDeviceLimit(t *testing.T) {
 	t.Parallel()
 
-	f := &Factory{pmem: newPmemSource(cfg.BuilderConfig{})}
-	assert.Nil(t, f.pmem)
+	assert.Equal(t, fc.MaxPmemDevices, metadata.MaxPmemLayers)
+}
+
+func TestAcquirePmem_NoLayers(t *testing.T) {
+	t.Parallel()
+
+	f, store := newPmemTestFactory(t)
+	require.NotNil(t, f.pmem, "the source is always there; metadata decides")
 
 	cleanup := NewCleanup()
-	pmem, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, fcExitedForTest)
+	meta := pmemTestMeta(0)
+	meta.Pmem = nil
+	// A template without layers is not checked at all, not even its build ID.
+	pmem, err := f.acquirePmem(t.Context(), cleanup, pmemTestConfig, pmemTestRuntime, meta, "another-build", fcExitedForTest)
 	require.NoError(t, err)
 	assert.Nil(t, pmem)
+	assert.Equal(t, 0, store.HolderCount())
 	require.NoError(t, cleanup.Run(t.Context()))
 }
 
-func TestAcquirePmem_Static(t *testing.T) {
+func TestAcquirePmem(t *testing.T) {
 	t.Parallel()
 
-	l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
-	l1 := pmemTestLayer('b', "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-	f, store := newPmemTestFactory(t, map[string]pmemPlan{
-		pmemTestTemplate: {Layers: []pmemLayer{l0, l1}},
-	}, l0, l1)
+	meta := pmemTestMeta(2)
+	f, store := newPmemTestFactory(t, meta.Pmem.Layers...)
 
 	cleanup := NewCleanup()
-	pmem, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, fcExitedForTest)
+	pmem, err := f.acquirePmem(t.Context(), cleanup, pmemTestConfig, pmemTestRuntime, meta, pmemTestBuild, fcExitedForTest)
 	require.NoError(t, err)
 	require.NotNil(t, pmem)
 	assert.Equal(t, 2, store.HolderCount())
 
-	assert.Equal(t, fc.PmemRootExt4, pmem.Root, "root defaults to ext4")
-	assert.False(t, pmem.Initramfs)
+	assert.Equal(t, fc.PmemRootOverlay, pmem.Root)
+	assert.Equal(t, metadata.PmemWritableDiskLayoutV1, pmem.Layout)
+	assert.True(t, pmem.Initramfs)
 	require.Len(t, pmem.Devices, 2)
-	for i, l := range []pmemLayer{l0, l1} {
-		ref := layerstore.LayerRef{Scope: l.Scope, Digest: l.Digest, Length: l.Length, LayerRowID: l.LayerRowID}
+	for i, l := range meta.Pmem.Layers {
 		d := pmem.Devices[i]
 		assert.Equal(t, []string{"layer0", "layer1"}[i], d.ID)
-		assert.Equal(t, layerstore.SandboxPath("/fc-vm", ref), d.SandboxPath)
+		assert.Equal(t, layerstore.SandboxPath("/fc-vm", l.LayerRef()), d.SandboxPath)
 		assert.Equal(t, "/fc-vm/shared-layers/team-1/"+l.Digest+".erofs", d.SandboxPath)
 		assert.True(t, strings.HasSuffix(d.HostPath, "/template-cache/shared-layers/team-1/"+l.Digest+".erofs"), d.HostPath)
 		assert.FileExists(t, d.HostPath)
@@ -120,18 +152,66 @@ func TestAcquirePmem_Static(t *testing.T) {
 	assert.Equal(t, 0, store.HolderCount())
 }
 
+// The checks run before anything is acquired.
+func TestAcquirePmem_Refused(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		meta    func() metadata.Template
+		buildID string
+		kernel  string
+		want    error
+	}{
+		"metadata of another build": {
+			meta:    func() metadata.Template { return pmemTestMeta(1) },
+			buildID: "22222222-0000-0000-0000-000000000002",
+			want:    ErrPmemBuildIDMismatch,
+		},
+		"initramfs of another kernel": {
+			meta:   func() metadata.Template { return pmemTestMeta(1) },
+			kernel: "vmlinux-6.1.200",
+			want:   metadata.ErrInvalidPmemLayout,
+		},
+		"too many layers": {
+			meta: func() metadata.Template { return pmemTestMeta(fc.MaxPmemDevices + 1) },
+			want: metadata.ErrInvalidPmemLayout,
+		},
+		"empty layer list": {
+			meta: func() metadata.Template { return pmemTestMeta(0) },
+			want: metadata.ErrInvalidPmemLayout,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			meta := tc.meta()
+			f, store := newPmemTestFactory(t, meta.Pmem.Layers...)
+			buildID := pmemTestBuild
+			if tc.buildID != "" {
+				buildID = tc.buildID
+			}
+			config := pmemTestConfig
+			if tc.kernel != "" {
+				config = &Config{FirecrackerConfig: fc.Config{KernelVersion: tc.kernel}}
+			}
+
+			pmem, err := f.acquirePmem(t.Context(), NewCleanup(), config, pmemTestRuntime, meta, buildID, fcExitedForTest)
+			require.ErrorIs(t, err, tc.want)
+			assert.Nil(t, pmem)
+			assert.Equal(t, 0, store.HolderCount(), "nothing is acquired")
+		})
+	}
+}
+
 func TestAcquirePmem_PartialFailure(t *testing.T) {
 	t.Parallel()
 
-	l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
-	l1 := pmemTestLayer('b', "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+	meta := pmemTestMeta(2)
 	// Only the first layer is on the node.
-	f, store := newPmemTestFactory(t, map[string]pmemPlan{
-		pmemTestTemplate: {Layers: []pmemLayer{l0, l1}},
-	}, l0)
+	f, store := newPmemTestFactory(t, meta.Pmem.Layers[0])
 
 	cleanup := NewCleanup()
-	pmem, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, fcExitedForTest)
+	pmem, err := f.acquirePmem(t.Context(), cleanup, pmemTestConfig, pmemTestRuntime, meta, pmemTestBuild, fcExitedForTest)
 	require.Error(t, err)
 	assert.Nil(t, pmem)
 	require.ErrorIs(t, err, layerstore.ErrLayerNotFound)
@@ -142,111 +222,48 @@ func TestAcquirePmem_PartialFailure(t *testing.T) {
 	assert.Equal(t, 0, store.HolderCount())
 }
 
-func TestAcquirePmem_TooMany(t *testing.T) {
+func TestAcquirePmem_PlatformLayerMissing(t *testing.T) {
 	t.Parallel()
 
-	layers := make([]pmemLayer, fc.MaxPmemDevices+1)
-	for i := range layers {
-		layers[i] = pmemTestLayer("0123456789"[i], "11111111-2222-3333-4444-555555555555")
-	}
-	f, store := newPmemTestFactory(t, map[string]pmemPlan{pmemTestTemplate: {Layers: layers}}, layers...)
+	meta := pmemTestMeta(1)
+	meta.Pmem.Layers[0].Scope = layerstore.ScopePlatform
+	meta.Pmem.Layers[0].LayerRowID = ""
+	f, _ := newPmemTestFactory(t)
 
-	cleanup := NewCleanup()
-	_, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, fcExitedForTest)
-	require.ErrorIs(t, err, fc.ErrPmemDeviceLimit)
-	assert.Equal(t, 0, store.HolderCount(), "nothing is acquired")
-	require.NoError(t, cleanup.Run(t.Context()))
+	_, err := f.acquirePmem(t.Context(), NewCleanup(), pmemTestConfig, pmemTestRuntime, meta, pmemTestBuild, fcExitedForTest)
+	require.ErrorIs(t, err, layerstore.ErrLayerUnavailable)
+	assert.Equal(t, codes.Unavailable, layerstore.Code(err))
 }
 
-func TestAcquirePmem_UnknownTemplate(t *testing.T) {
+func TestAcquireTemplatePmem(t *testing.T) {
 	t.Parallel()
 
-	l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
-	f, store := newPmemTestFactory(t, map[string]pmemPlan{"other-template": {Layers: []pmemLayer{l0}}}, l0)
+	meta := pmemTestMeta(1)
+	f, store := newPmemTestFactory(t, meta.Pmem.Layers...)
+	local := template.NewLocalTemplate(storage.CachePaths{Paths: storage.Paths{BuildID: pmemTestBuild}}, nil, nil)
 
-	pmem, err := f.acquirePmem(t.Context(), NewCleanup(), &Config{}, pmemTestRuntime, fcExitedForTest)
-	require.NoError(t, err)
-	assert.Nil(t, pmem)
-	assert.Equal(t, 0, store.HolderCount())
-}
+	t.Run("masked with metadata", func(t *testing.T) {
+		t.Parallel()
 
-func TestAcquirePmem_EmptyLayers(t *testing.T) {
-	t.Parallel()
+		cleanup := NewCleanup()
+		pmem, err := f.acquireTemplatePmem(t.Context(), cleanup, pmemTestConfig, pmemTestRuntime,
+			template.NewMaskTemplate(local, template.WithMetadata(meta)), fcExitedForTest)
+		require.NoError(t, err)
+		require.NotNil(t, pmem)
+		require.Len(t, pmem.Devices, 1)
+		require.NoError(t, cleanup.Run(t.Context()))
+	})
 
-	f, store := newPmemTestFactory(t, map[string]pmemPlan{pmemTestTemplate: {Layers: []pmemLayer{}}})
+	t.Run("metadata read fails", func(t *testing.T) {
+		t.Parallel()
 
-	pmem, err := f.acquirePmem(t.Context(), NewCleanup(), &Config{}, pmemTestRuntime, fcExitedForTest)
-	require.NoError(t, err)
-	assert.Nil(t, pmem)
-	assert.Equal(t, 0, store.HolderCount())
-}
+		// A read error is never taken for a template without layers.
+		pmem, err := f.acquireTemplatePmem(t.Context(), NewCleanup(), pmemTestConfig, pmemTestRuntime, local, fcExitedForTest)
+		require.Error(t, err)
+		assert.Nil(t, pmem)
+	})
 
-func TestAcquirePmem_BadFile(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	badJSON := filepath.Join(dir, "bad.json")
-	require.NoError(t, os.WriteFile(badJSON, []byte("{not json"), 0o644))
-
-	for name, file := range map[string]string{
-		"missing":  filepath.Join(dir, "missing.json"),
-		"bad json": badJSON,
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			f := &Factory{pmem: newPmemSource(cfg.BuilderConfig{PmemStaticLayersFile: file})}
-			_, err := f.acquirePmem(t.Context(), NewCleanup(), &Config{}, pmemTestRuntime, fcExitedForTest)
-			require.Error(t, err)
-		})
-	}
-}
-
-// The build VM, sandboxes created from the template, and their resumes and reboots after a
-// pause all find the template's entry, although a paused sandbox runs under its snapshot ID.
-func TestAcquirePmem_StableTemplateKey(t *testing.T) {
-	t.Parallel()
-
-	build := pmemTestRuntime
-	build.SandboxType = sandboxtypes.SandboxTypeBuild
-	afterPause := pmemTestRuntime
-	afterPause.TemplateID = "snapshot-1"
-
-	for name, tc := range map[string]struct {
-		config  Config
-		runtime sandboxtypes.RuntimeMetadata
-	}{
-		// Template builds leave BaseTemplateID empty.
-		"build vm":             {config: Config{}, runtime: build},
-		"create from template": {config: Config{BaseTemplateID: pmemTestTemplate}, runtime: pmemTestRuntime},
-		// Resume and reboot of a paused sandbox both carry the snapshot ID as TemplateID.
-		"resume after pause": {config: Config{BaseTemplateID: pmemTestTemplate}, runtime: afterPause},
-		"reboot after pause": {config: Config{BaseTemplateID: pmemTestTemplate}, runtime: afterPause},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
-			f, store := newPmemTestFactory(t, map[string]pmemPlan{pmemTestTemplate: {Layers: []pmemLayer{l0}}}, l0)
-
-			cleanup := NewCleanup()
-			pmem, err := f.acquirePmem(t.Context(), cleanup, &tc.config, tc.runtime, fcExitedForTest)
-			require.NoError(t, err)
-			require.NotNil(t, pmem)
-			require.Len(t, pmem.Devices, 1)
-			assert.Equal(t, 1, store.HolderCount())
-
-			require.NoError(t, cleanup.Run(t.Context()))
-			assert.Equal(t, 0, store.HolderCount())
-		})
-	}
-}
-
-func TestPmemTemplateID(t *testing.T) {
-	t.Parallel()
-
-	assert.Equal(t, pmemTestTemplate, pmemTemplateID(&Config{}, pmemTestRuntime))
-	assert.Equal(t, "base-1", pmemTemplateID(&Config{BaseTemplateID: "base-1"}, pmemTestRuntime))
+	assert.Eventually(t, func() bool { return store.HolderCount() == 0 }, 5*time.Second, 10*time.Millisecond)
 }
 
 // A cold boot whose Create fails after the devices are attached and whose Stop then times out
@@ -255,15 +272,12 @@ func TestPmemTemplateID(t *testing.T) {
 func TestAcquirePmem_ReleasesAfterFCExits(t *testing.T) {
 	t.Parallel()
 
-	l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
-	l1 := pmemTestLayer('b', "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-	f, store := newPmemTestFactory(t, map[string]pmemPlan{
-		pmemTestTemplate: {Layers: []pmemLayer{l0, l1}},
-	}, l0, l1)
+	meta := pmemTestMeta(2)
+	f, store := newPmemTestFactory(t, meta.Pmem.Layers...)
 
 	exited := make(chan struct{})
 	cleanup := NewCleanup()
-	pmem, err := f.acquirePmem(t.Context(), cleanup, &Config{}, pmemTestRuntime, func() <-chan struct{} { return exited })
+	pmem, err := f.acquirePmem(t.Context(), cleanup, pmemTestConfig, pmemTestRuntime, meta, pmemTestBuild, func() <-chan struct{} { return exited })
 	require.NoError(t, err)
 	require.NotNil(t, pmem)
 
@@ -278,12 +292,11 @@ func TestAcquirePmem_ReleasesAfterFCExits(t *testing.T) {
 func TestReleasePmemLayer(t *testing.T) {
 	t.Parallel()
 
-	l0 := pmemTestLayer('a', "11111111-2222-3333-4444-555555555555")
-	f, store := newPmemTestFactory(t, map[string]pmemPlan{}, l0)
-	ref := layerstore.LayerRef{Scope: l0.Scope, Digest: l0.Digest, Length: l0.Length, LayerRowID: l0.LayerRowID}
+	l0 := pmemTestLayer(0, 'a')
+	f, store := newPmemTestFactory(t, l0)
 
 	acquire := func() layerstore.Handle {
-		h, _, err := f.pmem.store.Acquire(t.Context(), ref, pmemHolder(pmemTestRuntime))
+		h, _, err := f.pmem.store.Acquire(t.Context(), l0.LayerRef(), pmemHolder(pmemTestRuntime))
 		require.NoError(t, err)
 
 		return h

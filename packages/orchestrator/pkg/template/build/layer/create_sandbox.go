@@ -17,6 +17,7 @@ import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/config"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/filesystem"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/constants"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/env"
 	"github.com/e2b-dev/infra/packages/shared/pkg/fc/models"
 	"github.com/e2b-dev/infra/packages/shared/pkg/featureflags"
@@ -37,6 +38,7 @@ type CreateSandbox struct {
 	ioEngine        *string
 	preBootFn       sandbox.PreBootFn
 	inspectFstab    fstabInspector
+	sourceMeta      *metadata.Template
 }
 
 const (
@@ -51,6 +53,7 @@ type createSandboxOptions struct {
 	ioEngine        *string
 	preBootFn       sandbox.PreBootFn
 	inspectFstab    fstabInspector
+	sourceMeta      *metadata.Template
 }
 
 type CreateSandboxOption func(*createSandboxOptions)
@@ -109,6 +112,7 @@ func NewCreateSandbox(config *sandbox.Config, sandboxFactory *sandbox.Factory, t
 		ioEngine:        opts.ioEngine,
 		preBootFn:       opts.preBootFn,
 		inspectFstab:    opts.inspectFstab,
+		sourceMeta:      opts.sourceMeta,
 	}
 }
 
@@ -128,7 +132,7 @@ func (cs *CreateSandbox) Sandbox(
 		return nil, fmt.Errorf("create memfile: %w", err)
 	}
 
-	template := sbxtemplate.NewMaskTemplate(sourceTemplate, sbxtemplate.WithMemfile(memfile))
+	template := sbxtemplate.NewMaskTemplate(sourceTemplate, sbxtemplate.WithMemfile(memfile), cs.sourceMetadataOption())
 
 	kvmClock, err := utils.IsGTEVersion(cs.config.Envd.Version, minEnvdVersionForKVMClock)
 	if err != nil {

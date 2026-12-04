@@ -138,6 +138,18 @@ func (s *ServerStore) TemplateCreate(ctx context.Context, templateRequest *templ
 		cmdlineArgs = nil
 	}
 
+	// Read once here, next to the cmdline flag and before the build hashes anything, so the
+	// base layer key and the metadata come from the same read.
+	pmemLayout, pmemErr := s.buildPmemLayout(cfg, kernelVersion)
+	if pmemErr != nil {
+		s.logger.Error(ctx, "invalid pmem layout for template build", zap.Error(pmemErr),
+			logger.WithTemplateID(cfg.GetTemplateID()),
+			logger.WithBuildID(cfg.GetBuildID()),
+		)
+
+		return nil, status.Error(codes.Internal, "invalid build configuration, contact support")
+	}
+
 	fcInfo, err := fcversion.New(firecrackerVersion)
 	if err != nil {
 		return nil, fmt.Errorf("invalid resolved firecracker version %q: %w", firecrackerVersion, err)
@@ -238,6 +250,7 @@ func (s *ServerStore) TemplateCreate(ctx context.Context, templateRequest *templ
 		FirecrackerVersion:   firecrackerVersion,
 		CmdlineArgs:          cmdlineArgs,
 		CPUTemplate:          cpuTemplate,
+		Pmem:                 pmemLayout,
 	}
 
 	logs := buildlogger.NewLogEntryLogger()

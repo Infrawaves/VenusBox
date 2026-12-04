@@ -79,8 +79,7 @@ type LayerStore interface {
 // Errors returned by LayerStore implementations. Wrap them with %w so callers can use errors.Is, and map them to
 // gRPC codes with Code at the server boundary.
 var (
-	// ErrLayerNotFound: the layer object does not exist in object storage, or a platform layer file is missing
-	// from the runtime directory of a node where it is expected. Not retried on another node.
+	// ErrLayerNotFound: the team layer object does not exist in object storage. Not retried on another node.
 	ErrLayerNotFound = errors.New("layer not found")
 	// ErrLayerCorrupt: length or digest mismatch. The temporary file is discarded; not retried.
 	ErrLayerCorrupt = errors.New("layer verification failed")

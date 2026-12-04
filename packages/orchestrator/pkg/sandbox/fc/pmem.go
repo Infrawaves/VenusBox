@@ -4,8 +4,11 @@ package fc
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -168,6 +171,25 @@ func (t Config) HostInitrdPath(config cfg.BuilderConfig) string {
 	}
 
 	return filepath.Join(config.HostKernelsDir, t.KernelVersion, initramfsFileName)
+}
+
+// HostInitramfsDigest is the sha256 of the kernel's initramfs, lowercase hex, which a build
+// records in the template's pmem metadata. A missing file is an error: a kernel without an
+// initramfs cannot boot a template with layers.
+func (t Config) HostInitramfsDigest(config cfg.BuilderConfig) (string, error) {
+	path := t.HostInitrdPath(config)
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open initramfs of kernel %s: %w", t.KernelVersion, err)
+	}
+	defer f.Close()
+
+	sha := sha256.New()
+	if _, err := io.Copy(sha, f); err != nil {
+		return "", fmt.Errorf("read initramfs %s: %w", path, err)
+	}
+
+	return hex.EncodeToString(sha.Sum(nil)), nil
 }
 
 // sandboxInitrdPath is ${SandboxDir}/<kernel>/initramfs, next to the kernel symlink.
