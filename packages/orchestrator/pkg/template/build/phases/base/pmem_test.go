@@ -173,6 +173,19 @@ func TestDerivedPmem(t *testing.T) {
 		require.ErrorIs(t, err, os.ErrNotExist)
 	})
 
+	t.Run("refuses a parent whose metadata is another build's", func(t *testing.T) {
+		t.Parallel()
+
+		const otherBuild = "22222222-0000-0000-0000-000000000002"
+		other := parent
+		other.Template.BuildID = otherBuild
+		index := fakeIndex{byBuild: map[string]metadata.Template{pmemParentBuild: other}}
+		_, err := derivedBuilder(dir, index).Layer(t.Context(), phases.LayerResult{}, "hash")
+		var phaseErr *phases.PhaseBuildError
+		require.ErrorAs(t, err, &phaseErr)
+		assert.ErrorContains(t, err, otherBuild)
+	})
+
 	t.Run("a parent without layers is untouched", func(t *testing.T) {
 		t.Parallel()
 

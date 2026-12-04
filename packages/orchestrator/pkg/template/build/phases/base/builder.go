@@ -324,7 +324,7 @@ func (bb *BaseBuilder) Layer(
 			return phases.LayerResult{}, fmt.Errorf("error getting base template: %w", err)
 		}
 
-		derived, err := bb.derivedPmem(tm.BasedOn(sourceMeta))
+		derived, err := bb.derivedPmem(tm, sourceMeta)
 		if err != nil {
 			return phases.LayerResult{}, err
 		}
