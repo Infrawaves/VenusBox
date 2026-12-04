@@ -196,6 +196,7 @@ func (ppb *PostProcessingBuilder) Build(
 	// Collect sandbox creation options
 	sandboxOptions := []layer.CreateSandboxOption{
 		layer.WithIoEngine(ioEngine),
+		layer.WithSourceMetadata(sourceLayer.Metadata),
 	}
 	if sourceLayer.Cached {
 		sandboxOptions = append(sandboxOptions, layer.ReservedBlocksOptions(ctx, ppb.featureFlags, ppb.Config.RootfsBlockSize())...)

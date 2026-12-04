@@ -154,5 +154,13 @@ func baseLayerKey(indexVersion, provisionVersion, baseSource string, buildContex
 		keys = append(keys, fmt.Sprintf("%s:%d:%d", envdMemoryProtectionKey, rootfs.EnvdMemoryMinMiB, rootfs.EnvdMemoryLowMiB))
 	}
 
+	// Only for a from-image build with layers, for the same reason as cmdline: every other
+	// build keeps its key byte for byte. The kernel is in it because the base key otherwise is
+	// not, while the recorded initramfs belongs to one kernel. A build from another template
+	// already has its parent's build ID in the key, and the parent's layers never change.
+	if rendersRootfsFiles(buildContext) && buildContext.Config.Pmem != nil {
+		keys = append(keys, "pmem:"+buildContext.Config.Pmem.Fingerprint(buildContext.Config.KernelVersion))
+	}
+
 	return cache.HashKeys(indexVersion, keys...)
 }

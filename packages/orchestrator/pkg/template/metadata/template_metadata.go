@@ -269,6 +269,10 @@ type Template struct {
 	// in-place stamps. V1 metadata discards it, and such a lineage gates on the baked
 	// version unless given one.
 	RunningEnvdVersion string `json:"running_envd_version,omitempty"`
+
+	// Pmem is the template's read-only EROFS layer chain (W0 K2); nil, and absent from the
+	// JSON, for a template without layers. Lineage state carried by every copy-constructor.
+	Pmem *PmemLayout `json:"pmem,omitempty"`
 }
 
 // IsFilesystemOnly reports whether this snapshot persists only the filesystem
@@ -331,6 +335,7 @@ func (t Template) BasedOn(
 		Start:        t.Start,
 		FromTemplate: &ft,
 		FromImage:    nil,
+		Pmem:         t.Pmem,
 	}
 }
 
@@ -347,6 +352,7 @@ func (t Template) NewVersionTemplate(metadata TemplateMetadata) Template {
 		CPUTemplate:      t.CPUTemplate,
 		BuildCPUTemplate: t.BuildCPUTemplate,
 		VcpuCount:        t.VcpuCount,
+		Pmem:             t.Pmem,
 	}
 }
 
@@ -363,6 +369,7 @@ func (t Template) SameVersionTemplate(metadata TemplateMetadata) Template {
 		CPUTemplate:      t.CPUTemplate,
 		BuildCPUTemplate: t.BuildCPUTemplate,
 		VcpuCount:        t.VcpuCount,
+		Pmem:             t.Pmem,
 	}
 }
 
@@ -399,6 +406,7 @@ func (t Template) WithPrefetch(prefetch *Prefetch) Template {
 		BuildCPUTemplate:   t.BuildCPUTemplate,
 		VcpuCount:          t.VcpuCount,
 		RunningEnvdVersion: t.RunningEnvdVersion,
+		Pmem:               t.Pmem,
 	}
 }
 

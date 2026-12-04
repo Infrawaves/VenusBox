@@ -354,19 +354,23 @@ Key mechanisms (all under `pkg/sandbox/`):
 - **Copy-on-write rootfs** (`rootfs/`, `nbd/`, `block/`): the template rootfs stays read-only;
   writes go to a per-sandbox COW cache exposed to Firecracker as an NBD block device served by
   an in-process userspace NBD server. On pause, the dirty blocks are exported as a diff.
-- **Read-only pmem layers** (`pmem.go`, `fc/pmem.go`, experimental): when `PMEM_STATIC_LAYERS_FILE`
-  is set, a template listed in that JSON file (keyed by `BaseTemplateID`, or by the template being
-  built) gets its EROFS layers as read-only virtio-pmem devices. The start script links each layer
-  file into the sandbox's mount namespace at `/fc-vm/shared-layers/<scope>/<digest>.erofs`. A cold
-  boot (template build, filesystem-only reboot) attaches the devices through the FC API; a resume
-  only creates the links, and `loadSnapshot` reopens the devices recorded in the snapshot. Each
-  layer is acquired from `pkg/layerstore` before Firecracker starts and released by the sandbox's
-  cleanup once Firecracker has exited; if Stop cannot confirm the exit, the release waits in
-  the background until the process is reaped.
-  Templates not in the file, or with no layers, boot exactly as before. For now the layer list
-  comes from that file instead of template metadata, the layer store only checks that pre-placed
-  files exist (nothing builds, downloads or verifies layers), and the list is not part of the
-  build cache key.
+- **Read-only pmem layers** (`pmem.go`, `fc/pmem.go`, experimental): a template whose metadata
+  carries a `pmem` layout (`template/metadata/pmem_layout.go`: EROFS root, layer list, initramfs,
+  writable disk layout) gets its EROFS layers as read-only virtio-pmem devices. The start script
+  links each layer file into the sandbox's mount namespace at
+  `/fc-vm/shared-layers/<scope>/<digest>.erofs`. A cold boot (template build, filesystem-only
+  reboot) attaches the devices through the FC API and loads the kernel's initramfs; a resume only
+  creates the links, and `loadSnapshot` reopens the devices recorded in the snapshot. Before any
+  layer is acquired from `pkg/layerstore`, the layout is checked against the template's build ID
+  and the boot kernel; a bad layout, a missing team layer or a corrupt one is refused for good
+  (`server/pmem.go`), a platform layer missing on this node is `Unavailable`. Each layer is
+  released by the sandbox's cleanup once Firecracker has exited; if Stop cannot confirm the exit,
+  the release waits in the background until the process is reaped. Metadata without `pmem`
+  boots exactly as before. Until builds produce layers, template-manager reads the layout of
+  from-image builds from `PMEM_STATIC_LAYERS_FILE` once per build; it goes into the metadata and,
+  only for those builds, into the base layer cache key. Builds from such a template inherit the
+  layers and record the initramfs of their own kernel. The layer store only checks that
+  pre-placed files exist.
 - **Template cache** (`template/`): templates are fetched lazily from object storage and cached
   on local disk (and optionally on a shared NFS chunk cache, or fetched peer-to-peer from other
   nodes before upload completes). Every reader of a cached template holds a pin on it — a

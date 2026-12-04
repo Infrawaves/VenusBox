@@ -388,6 +388,10 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 
 	meta, err := template.Metadata()
 	if err != nil {
+		if refusal := pmemRefusal(ctx, err); refusal != nil {
+			return nil, refusal
+		}
+
 		return nil, fmt.Errorf("failed to read template metadata: %w", err)
 	}
 
@@ -453,6 +457,11 @@ func (s *Server) Create(ctx context.Context, req *orchestrator.SandboxCreateRequ
 		if refusal := volumeRefusal(ctx, err); refusal != nil {
 			// The user's volume is unusable; the orchestrator itself is fine.
 			telemetry.ReportError(ctx, "sandbox volume not usable", err, telemetry.WithSandboxID(req.GetSandbox().GetSandboxId()))
+
+			return nil, refusal
+		}
+		if refusal := pmemRefusal(ctx, err); refusal != nil {
+			telemetry.ReportError(ctx, "sandbox pmem layers not usable", err, telemetry.WithSandboxID(req.GetSandbox().GetSandboxId()))
 
 			return nil, refusal
 		}

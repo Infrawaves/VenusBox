@@ -119,6 +119,9 @@ func (b *EnsureFreeDiskBuilder) Layer(
 	}
 
 	meta, err := b.index.Cached(ctx, layerMeta.Template.BuildID)
+	if err == nil {
+		err = cache.CheckPmemHit(meta, layerMeta.Template.BuildID, sourceLayer.Metadata.Pmem)
+	}
 	if err != nil {
 		logger.L().Info(ctx, "resize-disk artifact unavailable in cache, building it",
 			zap.Error(err),

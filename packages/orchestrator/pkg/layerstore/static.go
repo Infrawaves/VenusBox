@@ -52,6 +52,12 @@ func (s *StaticLayerStore) Acquire(ctx context.Context, ref LayerRef, h Holder) 
 
 	info, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
+		// Platform layers are provisioned per node, like /fc-kernels: one missing here may be
+		// present on another node. A team layer file stands in for the object itself.
+		if ref.Scope == ScopePlatform {
+			return Handle{}, "", fmt.Errorf("%w: platform layer %s is not on this node", ErrLayerUnavailable, path)
+		}
+
 		return Handle{}, "", fmt.Errorf("%w: %s", ErrLayerNotFound, path)
 	}
 	if err != nil {

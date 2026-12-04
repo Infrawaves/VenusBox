@@ -147,6 +147,18 @@ func TestStaticLayerStoreErrors(t *testing.T) {
 		assert.Equal(t, codes.FailedPrecondition, Code(err))
 	})
 
+	t.Run("missing platform layer", func(t *testing.T) {
+		t.Parallel()
+
+		store, _ := newStaticStore(t)
+		ref := LayerRef{Scope: ScopePlatform, Digest: teamRef().Digest, Length: teamRef().Length}
+		_, _, err := store.Acquire(t.Context(), ref, sandboxHolder())
+		require.ErrorIs(t, err, ErrLayerUnavailable)
+		require.NotErrorIs(t, err, ErrLayerNotFound)
+		assert.Equal(t, codes.Unavailable, Code(err))
+		assert.Equal(t, 0, store.HolderCount())
+	})
+
 	t.Run("wrong length", func(t *testing.T) {
 		t.Parallel()
 

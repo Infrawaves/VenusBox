@@ -249,6 +249,8 @@ func (bb *BaseBuilder) buildLayerFromOCI(
 
 	sandboxOptions := []layer.CreateSandboxOption{
 		layer.WithRootfsCachePath(rootfsPath),
+		// The local template has no metadata of its own.
+		layer.WithSourceMetadata(baseMetadata),
 	}
 	sandboxOptions = append(sandboxOptions, layer.ReservedBlocksOptions(ctx, bb.featureFlags, bb.Config.RootfsBlockSize())...)
 	sandboxOptions = append(sandboxOptions, layer.BootDiagnosticsOptions(ctx, bb.featureFlags)...)
@@ -322,9 +324,14 @@ func (bb *BaseBuilder) Layer(
 			return phases.LayerResult{}, fmt.Errorf("error getting base template: %w", err)
 		}
 
+		derived, err := bb.derivedPmem(tm, sourceMeta)
+		if err != nil {
+			return phases.LayerResult{}, err
+		}
+
 		// From template is always cached, never needs to be built
 		return phases.LayerResult{
-			Metadata: tm.BasedOn(sourceMeta),
+			Metadata: derived,
 			Hash:     hash,
 			Cached:   true,
 		}, nil
@@ -347,6 +354,7 @@ func (bb *BaseBuilder) Layer(
 			FromTemplate: nil,
 			Start:        nil,
 			VcpuCount:    bb.Config.VCpuCount,
+			Pmem:         bb.Config.Pmem,
 		}
 
 		notCachedResult := phases.LayerResult{
@@ -368,6 +376,9 @@ func (bb *BaseBuilder) Layer(
 		}
 
 		meta, err = bb.index.Cached(ctx, bm.Template.BuildID)
+		if err == nil {
+			err = cache.CheckPmemHit(meta, bm.Template.BuildID, bb.Config.Pmem)
+		}
 		if err != nil {
 			logger.L().Info(ctx, "base layer metadata not found in cache, building new base layer", zap.Error(err), zap.String("hash", hash))
 

@@ -4,17 +4,17 @@ package sandbox
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
-	"sync"
 
 	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/cfg"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/layerstore"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/template"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 	"github.com/e2b-dev/infra/packages/shared/pkg/sandboxtypes"
 )
@@ -22,109 +22,63 @@ import (
 // pmemPlatformLayersDir is where platform (tool) layers are provisioned, like /fc-kernels (W0 K9).
 const pmemPlatformLayersDir = "/fc-tool-layers"
 
-// pmemSource is where a sandbox's pmem layer list comes from. For now it is a static file on
-// the node (PMEM_STATIC_LAYERS_FILE) served by layerstore.StaticLayerStore; template metadata
-// and the real store replace both later without changing acquirePmem's signature.
+// pmemSource attaches the layers a template's metadata lists (W0 K2). It is always present:
+// whether a sandbox has layers is decided by its template's metadata, not by node config.
+// layerstore.StaticLayerStore stands in for the W4 store.
 type pmemSource struct {
 	store      layerstore.LayerStore
 	sandboxDir string
-	// plans reads the file once, on first use.
-	plans func() (map[string]pmemPlan, error)
 }
 
-// pmemPlan is the layer list of one template in the static file, which is keyed by template ID.
-type pmemPlan struct {
-	// Root is ext4 or overlay; empty is ext4.
-	Root      string      `json:"root"`
-	Layout    int         `json:"layout,omitempty"`
-	Initramfs bool        `json:"initramfs"`
-	Layers    []pmemLayer `json:"layers"`
-}
+// ErrPmemBuildIDMismatch is template metadata whose build ID is not the template's own, so
+// its layer list may be another build's.
+var ErrPmemBuildIDMismatch = errors.New("template metadata belongs to another build")
 
-type pmemLayer struct {
-	Scope      string `json:"scope"`
-	Digest     string `json:"digest"`
-	Length     int64  `json:"length"`
-	LayerRowID string `json:"layer_row_id"`
-	FsUUID     string `json:"fs_uuid"`
-}
-
-// newPmemSource returns nil when no static layer file is configured, which turns pmem off.
 func newPmemSource(config cfg.BuilderConfig) *pmemSource {
-	path := config.PmemStaticLayersFile
-	if path == "" {
-		return nil
-	}
-
 	return &pmemSource{
 		store: layerstore.NewStaticLayerStore(layerstore.Paths{
 			TeamRoot:     filepath.Join(config.StorageConfig.TemplateCacheDir, "shared-layers"),
 			PlatformRoot: pmemPlatformLayersDir,
 		}),
 		sandboxDir: config.SandboxDir,
-		plans: sync.OnceValues(func() (map[string]pmemPlan, error) {
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return nil, fmt.Errorf("read pmem static layers file: %w", err)
-			}
-
-			var plans map[string]pmemPlan
-			if err := json.Unmarshal(data, &plans); err != nil {
-				return nil, fmt.Errorf("parse pmem static layers file %s: %w", path, err)
-			}
-
-			return plans, nil
-		}),
 	}
 }
 
-// pmemTemplateID is the key of the sandbox's entry in the static layers file. A sandbox's
-// runtime template ID becomes the snapshot's ID once it is paused, while BaseTemplateID stays
-// the template it was created from; template builds leave BaseTemplateID empty and run under
-// the ID of the template being built. Either way the build VM, the sandboxes created from the
-// template, their resumes and their reboots all look up the same entry.
-func pmemTemplateID(config *Config, runtime sandboxtypes.RuntimeMetadata) string {
-	if config.BaseTemplateID != "" {
-		return config.BaseTemplateID
-	}
-
-	return runtime.TemplateID
-}
-
-// acquirePmem looks up the template's layers, acquires each of them and registers its release
-// on cleanup as soon as it succeeds, so a failure part way through releases what was taken.
-// fcExit guards each release (see releasePmemLayer). It returns nil when pmem is off or the
-// template has no entry.
-func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, config *Config, runtime sandboxtypes.RuntimeMetadata, fcExit func() <-chan struct{}) (*fc.PmemConfig, error) {
-	if f.pmem == nil {
-		return nil, nil
-	}
-
-	plans, err := f.pmem.plans()
+// acquireTemplatePmem is acquirePmem for a cold boot, which has not read the metadata yet. Both
+// callers (template-build layer boots and reboots) mask the template with its metadata, so a
+// read error is a real failure, never a template without layers.
+func (f *Factory) acquireTemplatePmem(ctx context.Context, cleanup *Cleanup, config *Config, runtime sandboxtypes.RuntimeMetadata, t template.Template, fcExit func() <-chan struct{}) (*fc.PmemConfig, error) {
+	meta, err := t.Metadata()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read template metadata for pmem layers: %w", err)
 	}
 
-	// A template listed with no layers boots like one that is not listed at all.
-	templateID := pmemTemplateID(config, runtime)
-	plan, ok := plans[templateID]
-	if !ok || len(plan.Layers) == 0 {
+	return f.acquirePmem(ctx, cleanup, config, runtime, meta, t.Files().BuildID, fcExit)
+}
+
+// acquirePmem checks the layers meta lists, acquires each of them and registers its release on
+// cleanup as soon as it succeeds, so a failure part way through releases what was taken.
+// buildID is the template files' build ID (t.Files().BuildID). fcExit guards each release (see
+// releasePmemLayer). It returns nil, touching nothing, when meta has no layers.
+func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, config *Config, runtime sandboxtypes.RuntimeMetadata, meta metadata.Template, buildID string, fcExit func() <-chan struct{}) (*fc.PmemConfig, error) {
+	layout := meta.Pmem
+	if layout == nil {
 		return nil, nil
 	}
 
-	if len(plan.Layers) > fc.MaxPmemDevices {
-		return nil, fmt.Errorf("%w: template %s lists %d layers, at most %d", fc.ErrPmemDeviceLimit, templateID, len(plan.Layers), fc.MaxPmemDevices)
+	// Not runtime.BuildID: a template-build layer boot runs under the build being made, while
+	// its source template is the layer below.
+	if meta.Template.BuildID != buildID {
+		return nil, fmt.Errorf("%w: metadata of build %s says %q", ErrPmemBuildIDMismatch, buildID, meta.Template.BuildID)
 	}
-
-	root := plan.Root
-	if root == "" {
-		root = fc.PmemRootExt4
+	if err := layout.Validate(config.FirecrackerConfig.KernelVersion); err != nil {
+		return nil, fmt.Errorf("build %s: %w", buildID, err)
 	}
 
 	holder := pmemHolder(runtime)
-	devices := make([]fc.PmemDevice, 0, len(plan.Layers))
-	for i, l := range plan.Layers {
-		ref := layerstore.LayerRef{Scope: l.Scope, Digest: l.Digest, Length: l.Length, LayerRowID: l.LayerRowID}
+	devices := make([]fc.PmemDevice, 0, len(layout.Layers))
+	for i, l := range layout.Layers {
+		ref := l.LayerRef()
 
 		handle, hostPath, err := f.pmem.store.Acquire(ctx, ref, holder)
 		if err != nil {
@@ -135,7 +89,7 @@ func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, config *Con
 		})
 
 		devices = append(devices, fc.PmemDevice{
-			ID:          fmt.Sprintf("layer%d", i),
+			ID:          l.DeviceID,
 			SandboxPath: layerstore.SandboxPath(f.pmem.sandboxDir, ref),
 			HostPath:    hostPath,
 			FsUUID:      l.FsUUID,
@@ -144,9 +98,9 @@ func (f *Factory) acquirePmem(ctx context.Context, cleanup *Cleanup, config *Con
 
 	return &fc.PmemConfig{
 		Devices:   devices,
-		Root:      root,
-		Layout:    plan.Layout,
-		Initramfs: plan.Initramfs,
+		Root:      fc.PmemRootOverlay,
+		Layout:    layout.WritableDiskLayout,
+		Initramfs: true,
 	}, nil
 }
 
@@ -195,8 +149,8 @@ func pmemHolder(runtime sandboxtypes.RuntimeMetadata) layerstore.Holder {
 	return layerstore.Holder{Kind: layerstore.HolderSandbox, ID: runtime.SandboxID, ExecutionID: runtime.ExecutionID}
 }
 
-// WithPmemLayers makes CreateSandbox attach the template's pmem layers. Only template-build
-// layer boots and reboots pass it; the BusyBox provisioning boot stays as it is.
+// WithPmemLayers makes CreateSandbox attach the pmem layers its template's metadata lists. Only
+// template-build layer boots and reboots pass it; the BusyBox provisioning boot stays as it is.
 func WithPmemLayers() CreateOption {
 	return func(o *createOptions) { o.pmem = true }
 }

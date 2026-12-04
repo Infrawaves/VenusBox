@@ -124,6 +124,9 @@ func (sb *StepBuilder) Layer(
 			// Check if the layer is cached
 			meta, err := sb.index.Cached(ctx, m.Template.BuildID)
 			if err == nil {
+				err = cache.CheckPmemHit(meta, m.Template.BuildID, sourceLayer.Metadata.Pmem)
+			}
+			if err == nil {
 				return phases.LayerResult{
 					Metadata: meta,
 					Cached:   true,
@@ -195,7 +198,7 @@ func (sb *StepBuilder) Build(
 			layerTimeout,
 			append(
 				layer.ReservedBlocksOptions(ctx, sb.featureFlags, sb.Config.RootfsBlockSize()),
-				layer.BootDiagnosticsOptions(ctx, sb.featureFlags)...,
+				append(layer.BootDiagnosticsOptions(ctx, sb.featureFlags), layer.WithSourceMetadata(sourceLayer.Metadata))...,
 			)...,
 		)
 	} else {

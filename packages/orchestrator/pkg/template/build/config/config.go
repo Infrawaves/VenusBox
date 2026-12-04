@@ -3,6 +3,7 @@ package config
 import (
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/sandbox/fc/cputemplate"
 	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/build/core/oci/auth"
+	"github.com/e2b-dev/infra/packages/orchestrator/pkg/template/metadata"
 	"github.com/e2b-dev/infra/packages/shared/pkg/consts"
 	templatemanager "github.com/e2b-dev/infra/packages/shared/pkg/grpc/template-manager"
 	"github.com/e2b-dev/infra/packages/shared/pkg/storage"
@@ -91,6 +92,10 @@ type TemplateConfig struct {
 	// CPUTemplate is the CPU template every boot in this build applies, resolved once from
 	// the per-team flag at build start. Nil is none.
 	CPUTemplate *cputemplate.Template
+
+	// Pmem is the pmem layout a from-image build records in its metadata and adds to its base
+	// layer key, resolved once at build start. Nil is a build without layers.
+	Pmem *metadata.PmemLayout
 }
 
 // ObjectMetadata is the provenance stamped on a build's uploaded objects.
