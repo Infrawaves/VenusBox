@@ -42,5 +42,11 @@ start_pre() {
     if [ -e /dev/fuse ]; then
         chmod 666 /dev/fuse
     fi
+    # Same for the root disk readahead window that e2b-readahead.conf sets on
+    # the systemd family (see provision.sh). sysfs is mounted in sysinit, so it
+    # is there by now; a file opened before this keeps the 128 KiB default.
+    if [ -w /sys/block/vda/queue/read_ahead_kb ]; then
+        echo 16 > /sys/block/vda/queue/read_ahead_kb
+    fi
     return 0
 }

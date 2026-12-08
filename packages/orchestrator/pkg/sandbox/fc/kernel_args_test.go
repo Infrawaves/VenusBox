@@ -3,6 +3,7 @@
 package fc
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -317,4 +318,60 @@ func TestValidateCmdlineArgs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// swiotlb=noforce is added only for an x86 guest with RAM above 4 GiB (more than
+// 3072 MiB), a swiotlb value the caller already set wins, and the input is never modified.
+func TestWithSwiotlbNoforce(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		arch     string
+		memoryMB int64
+		args     map[string]string
+		want     map[string]string
+	}{
+		{name: "3072 MiB has no buffer to skip", arch: "amd64", memoryMB: 3072, args: nil, want: nil},
+		{name: "3073 MiB gets noforce", arch: "amd64", memoryMB: 3073, args: nil, want: map[string]string{"swiotlb": "noforce"}},
+		{
+			name: "4096 MiB keeps the other args", arch: "amd64", memoryMB: 4096,
+			args: map[string]string{"psi": "1"}, want: map[string]string{"psi": "1", "swiotlb": "noforce"},
+		},
+		{
+			name: "an explicit swiotlb wins", arch: "amd64", memoryMB: 4096,
+			args: map[string]string{"swiotlb": "force"}, want: map[string]string{"swiotlb": "force"},
+		},
+		{name: "arm64 is not changed", arch: "arm64", memoryMB: 4096, args: nil, want: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			before := maps.Clone(tt.args)
+			got := withSwiotlbNoforceFor(tt.arch, tt.args, tt.memoryMB)
+
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, before, tt.args, "the input must not be modified")
+			require.NoError(t, ValidateCmdlineArgs(got), "swiotlb is guest tuning, not a reserved parameter")
+		})
+	}
+}
+
+// A filesystem-only reboot replays the template's recorded cmdline args as
+// ProcessOptions.CmdlineArgs (sandbox/reboot.go). A recorded swiotlb=noforce must reach
+// the command line, and nothing else may change.
+func TestBuildKernelArgs_ReplayedSwiotlbNoforceIsApplied(t *testing.T) {
+	t.Parallel()
+
+	options := ProcessOptions{InitScriptPath: "/sbin/init", KvmClock: true}
+	base := buildKernelArgsFor("amd64", testIPv4, options)
+
+	options.CmdlineArgs = withSwiotlbNoforceFor("amd64", nil, 4096)
+	got := buildKernelArgsFor("amd64", testIPv4, options)
+
+	assert.Contains(t, " "+got.String()+" ", " swiotlb=noforce ")
+	delete(got, "swiotlb")
+	assert.Equal(t, base, got, "nothing outside the replayed args may change")
 }

@@ -1206,6 +1206,18 @@ var (
 	// a snapshot keeps booting the way it was built even if this flag later changes.
 	BuildKernelCmdlineArgs = NewStringFlag("build-kernel-cmdline-args", "")
 
+	// GuestSwiotlbNoforceFlag adds swiotlb=noforce to the guest kernel command line
+	// of a template build whose guest is x86 with more than 3072 MiB of RAM, which
+	// stops the guest from reserving a 64 MiB SWIOTLB bounce buffer no Firecracker
+	// device uses (see fc.WithSwiotlbNoforce in packages/orchestrator/pkg/sandbox/fc).
+	// Read once per build next to BuildKernelCmdlineArgs and merged into the same
+	// arguments, so it enters the base-layer cache key, is recorded in the template's
+	// metadata and is replayed when a filesystem-only snapshot cold-boots. A swiotlb
+	// value from BuildKernelCmdlineArgs wins. GUEST_SWIOTLB_NOFORCE sets the fallback
+	// where there is no LaunchDarkly. Off by default. Must stay off for confidential
+	// (SEV-SNP, TDX) guests.
+	GuestSwiotlbNoforceFlag = NewBoolFlag("guest-swiotlb-noforce", envBoolOr("GUEST_SWIOTLB_NOFORCE", false))
+
 	// BuildCPUTemplate is the per-team custom Firecracker CPU template every layer of a build
 	// boots with, as the PUT /cpu-config body.
 	// A template the build's host or Firecracker version cannot apply falls back to none.

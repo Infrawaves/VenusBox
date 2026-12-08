@@ -33,6 +33,19 @@ func TestProvisionScriptDefersChronySourceToBoot(t *testing.T) {
 	}
 }
 
+// The root disk's readahead window is set at boot by systemd-tmpfiles, the same way
+// /dev/fuse permissions are, and only for the root disk vda.
+func TestProvisionScriptSetsRootDiskReadahead(t *testing.T) {
+	t.Parallel()
+	const want = `echo 'w /sys/block/vda/queue/read_ahead_kb - - - - 16' > /etc/tmpfiles.d/e2b-readahead.conf`
+	if !strings.Contains(provisionScriptFile, want) {
+		t.Errorf("provision.sh missing the root disk readahead tmpfiles entry %q", want)
+	}
+	if strings.Count(provisionScriptFile, "read_ahead_kb") != 1 {
+		t.Error("provision.sh must set read_ahead_kb for vda only")
+	}
+}
+
 // Appending to /etc/ssh/sshd_config marks the package's conffile modified, and any later
 // openssh upgrade in a build step then blocks on dpkg's prompt until the build times out.
 // The extracted SSH block runs against two fixtures: a config that includes sshd_config.d
